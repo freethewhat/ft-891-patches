@@ -749,6 +749,34 @@ def patch_regions(
     return out
 
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+
+@contextlib.contextmanager
+def _cache_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize cold boots for the same cache key across sibling worker processes."""
+    if fcntl is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
 class AcceptanceSession:
     """Shared session that caches stock images, compiled patches, and cold-boot snapshots."""
 
@@ -762,6 +790,8 @@ class AcceptanceSession:
         flash_patches_dir: Path | None = None,
         boot_settle_ms: int = 6200,
         wdt_timeout_ms: int = 350,
+        snapshot_cache_dir: Path | None = None,
+        compiled_patches: dict[str, dict[str, list[Region]]] | None = None,
     ) -> None:
         self.stock_main = stock_main
         self.stock_panel = stock_panel
@@ -773,11 +803,16 @@ class AcceptanceSession:
         if not 1 <= wdt_timeout_ms <= 350:
             raise ValueError("wdt_timeout_ms must be between 1 and 350")
         self.wdt_timeout_ms = wdt_timeout_ms
+        self.snapshot_cache_dir = snapshot_cache_dir
         self._bindir: Path | None = None
-        self._compiled_patches: dict[str, dict[str, list[Region]]] = {}
+        self._compiled_patches: dict[str, dict[str, list[Region]]] = (
+            dict(compiled_patches) if compiled_patches else {}
+        )
         self._boot_snapshots: dict[
             tuple[tuple[str, ...], tuple[str, ...], bool, str], tuple[bytes, bytes]
         ] = {}
+        self._image_snapshots: dict[str, tuple[bytes, bytes]] = {}
+        self._named_snapshots: dict[str, bytes] = {}
         self._sim: Any | None = None
         self.menu_id_to_index, self.menu_index_to_id = load_menu_id_tables()
 
@@ -866,9 +901,12 @@ class AcceptanceSession:
         *,
         stock_panel: bool = False,
         main_transform: Callable[[bytes], bytes] | None = None,
+        fram_transform: Callable[[bytearray], None] | None = None,
         cache_tag: str = "",
     ) -> tuple[bytes, bytes]:
         """Return ``(snapshot_bytes, booted_lcd_bytes)`` for a patch stack (cached)."""
+        if fram_transform is not None and not cache_tag:
+            raise ValueError("fram_transform requires a non-empty cache_tag")
         key = (tuple(patches), tuple(upstream_patches), stock_panel, cache_tag)
         cached = self._boot_snapshots.get(key)
         if cached is not None:
@@ -879,15 +917,118 @@ class AcceptanceSession:
             main_img = main_transform(main_img)
         if stock_panel:
             panel_img = self.stock_panel
-        result = self.snapshot_images(main_img, panel_img)
+        result = self.snapshot_images(
+            main_img,
+            panel_img,
+            fram_transform=fram_transform,
+            cache_tag=cache_tag if fram_transform is not None else "",
+        )
         self._boot_snapshots[key] = result
         return result
 
-    def snapshot_images(self, main: bytes, panel: bytes) -> tuple[bytes, bytes]:
-        with self.radiosim.RadioSim(main, panel) as sim:
+    def _image_cache_digest(self, main: bytes, panel: bytes, cache_tag: str) -> str:
+        h = hashlib.sha256()
+        h.update(len(main).to_bytes(4, "big"))
+        h.update(main)
+        h.update(len(panel).to_bytes(4, "big"))
+        h.update(panel)
+        h.update(f":{self.boot_settle_ms}:{self.wdt_timeout_ms}:{cache_tag}".encode())
+        return h.hexdigest()
+
+    def _boot_pair(
+        self,
+        main: bytes,
+        panel: bytes,
+        *,
+        fram_transform: Callable[[bytearray], None] | None = None,
+    ) -> tuple[bytes, bytes]:
+        if fram_transform is None:
+            with self.radiosim.RadioSim(main, panel) as sim:
+                self._arm_wdt(sim)
+                self._boot_to_settled_operating(sim)
+                return sim.snapshot(), sim.lcd_bytes()
+
+        base_snap, _ = self.snapshot_images(main, panel)
+        with self.radiosim.RadioSim() as sim:
+            sim.restore(base_snap)
+            fram = bytearray(sim.fram_bytes())
+            fram_transform(fram)
+            sim.load_fram(bytes(fram))
+            sim.power_cycle()
             self._arm_wdt(sim)
             self._boot_to_settled_operating(sim)
             return sim.snapshot(), sim.lcd_bytes()
+
+    def snapshot_images(
+        self,
+        main: bytes,
+        panel: bytes,
+        *,
+        fram_transform: Callable[[bytearray], None] | None = None,
+        cache_tag: str = "",
+    ) -> tuple[bytes, bytes]:
+        if fram_transform is not None and not cache_tag:
+            return self._boot_pair(main, panel, fram_transform=fram_transform)
+
+        digest = self._image_cache_digest(main, panel, cache_tag)
+        cached = self._image_snapshots.get(digest)
+        if cached is not None:
+            return cached
+
+        cache_dir = self.snapshot_cache_dir
+        if cache_dir is not None:
+            snap_path = cache_dir / f"img-{digest}.snap"
+            lcd_path = cache_dir / f"img-{digest}.lcd"
+            if snap_path.is_file() and lcd_path.is_file():
+                pair = (snap_path.read_bytes(), lcd_path.read_bytes())
+                self._image_snapshots[digest] = pair
+                return pair
+            with _cache_lock(cache_dir / f"img-{digest}.lock"):
+                if snap_path.is_file() and lcd_path.is_file():
+                    pair = (snap_path.read_bytes(), lcd_path.read_bytes())
+                    self._image_snapshots[digest] = pair
+                    return pair
+                pair = self._boot_pair(main, panel, fram_transform=fram_transform)
+                _atomic_write_bytes(snap_path, pair[0])
+                _atomic_write_bytes(lcd_path, pair[1])
+                self._image_snapshots[digest] = pair
+                return pair
+
+        pair = self._boot_pair(main, panel, fram_transform=fram_transform)
+        self._image_snapshots[digest] = pair
+        return pair
+
+    def cached_snapshot(self, tag: str, producer: Callable[[], bytes]) -> bytes:
+        """Cache a derived snapshot across tests and worker processes for this run."""
+        if not tag:
+            raise ValueError("tag must be non-empty")
+        cached = self._named_snapshots.get(tag)
+        if cached is not None:
+            return cached
+
+        cache_dir = self.snapshot_cache_dir
+        if cache_dir is not None:
+            digest = hashlib.sha256(
+                f"named:{self.boot_settle_ms}:{self.wdt_timeout_ms}:{tag}".encode()
+            ).hexdigest()
+            snap_path = cache_dir / f"named-{digest}.snap"
+            if snap_path.is_file():
+                snap = snap_path.read_bytes()
+                self._named_snapshots[tag] = snap
+                return snap
+            with _cache_lock(cache_dir / f"named-{digest}.lock"):
+                if snap_path.is_file():
+                    snap = snap_path.read_bytes()
+                    self._named_snapshots[tag] = snap
+                    return snap
+                snap = producer()
+                _atomic_write_bytes(snap_path, snap)
+                self._named_snapshots[tag] = snap
+                return snap
+
+        snap = producer()
+        self._named_snapshots[tag] = snap
+        return snap
 
     def _arm_wdt(self, sim: Any) -> None:
         if self.wdt_timeout_ms > 0 and hasattr(sim, "set_wdt_timeout"):
@@ -1993,18 +2134,42 @@ class _WorkItem:
     label: str
 
 
-_HEAVY_SUITE_WEIGHTS: dict[str, int] = {
-    "tests/acceptance/test_bench_kit.py": 12,
-}
+_HEAVY_SUITE_WEIGHTS: dict[str, int] = {}
 _PER_TEST_WEIGHT_OVERRIDES: dict[str, int] = {
-    "patches/panel-relay/test_acceptance.py": 3,
-    "patches/menu-favorites/test_acceptance.py": 2,
-    "patches/atas-tune/test_acceptance.py": 3,
-    "patches/softkey-pages/test_acceptance.py": 2,
-    "patches/shift-multi/test_acceptance.py": 2,
+    "patches/panel-relay/test_acceptance.py": 6,
+    "patches/atas-tune/test_acceptance.py": 6,
+    "patches/cat-atas-tune/test_acceptance.py": 6,
+    "patches/swr-sweep/test_acceptance.py": 4,
+    "patches/function-pages/test_acceptance.py": 4,
+    "patches/dynamic-power/test_acceptance.py": 4,
+    "patches/voice-memory-repeat/test_acceptance.py": 4,
+    "tests/acceptance/test_bench_kit.py": 4,
+    "tests/acceptance/test_pota_and_digital.py": 4,
+    "patches/menu-favorites/test_acceptance.py": 3,
+    "patches/mode-select/test_acceptance.py": 3,
+    "patches/shift-multi/test_acceptance.py": 3,
+    "patches/softkey-pages/test_acceptance.py": 3,
+    "patches/swr-plot/test_acceptance.py": 3,
     "tests/acceptance/test_operator_controls.py": 3,
-    "tests/acceptance/test_pota_and_digital.py": 3,
     "tests/acceptance/test_tx_and_display_coexistence.py": 3,
+    "patches/quick-tune/test_acceptance.py": 2,
+}
+_MAX_CLASS_CHUNK_OVERRIDES: dict[str, int] = {
+    "patches/cat-atas-tune/test_acceptance.py": 1,
+    "patches/atas-tune/test_acceptance.py": 1,
+    "patches/menu-favorites/test_acceptance.py": 2,
+    "patches/panel-relay/test_acceptance.py": 2,
+    "patches/swr-sweep/test_acceptance.py": 2,
+    "patches/function-pages/test_acceptance.py": 2,
+    "patches/dynamic-power/test_acceptance.py": 2,
+    "patches/voice-memory-repeat/test_acceptance.py": 2,
+    "patches/shift-multi/test_acceptance.py": 2,
+    "patches/softkey-pages/test_acceptance.py": 2,
+    "patches/mode-select/test_acceptance.py": 2,
+    "tests/acceptance/test_bench_kit.py": 2,
+    "tests/acceptance/test_pota_and_digital.py": 1,
+    "tests/acceptance/test_operator_controls.py": 2,
+    "tests/acceptance/test_tx_and_display_coexistence.py": 2,
 }
 
 
@@ -2034,13 +2199,14 @@ def _build_work_items(
             by_class.setdefault(cls_name, []).append(method_name)
 
         per_test_weight = _PER_TEST_WEIGHT_OVERRIDES.get(rel, 1)
+        chunk_limit = min(
+            max_class_chunk, _MAX_CLASS_CHUNK_OVERRIDES.get(rel, max_class_chunk)
+        )
         for cls_name, methods in by_class.items():
-            total_chunks = (len(methods) + max_class_chunk - 1) // max_class_chunk
+            total_chunks = (len(methods) + chunk_limit - 1) // chunk_limit
             for chunk_idx in range(total_chunks):
                 chunk = tuple(
-                    methods[
-                        chunk_idx * max_class_chunk : (chunk_idx + 1) * max_class_chunk
-                    ]
+                    methods[chunk_idx * chunk_limit : (chunk_idx + 1) * chunk_limit]
                 )
                 suffix = (
                     f" [{chunk_idx + 1}/{total_chunks}]" if total_chunks > 1 else ""
@@ -2124,6 +2290,46 @@ def _run_work_item_worker(
     }
 
 
+def _precompile_local_patches(
+    gcc_image: str | None,
+) -> dict[str, dict[str, list[Region]]]:
+    """Compile local patches once in the parent so sibling workers skip linking."""
+    patches_dir = ROOT / "patches"
+    if not patches_dir.is_dir():
+        return {}
+    try:
+        bindir = binutils_dir()
+    except FileNotFoundError, RuntimeError:
+        return {}
+    compiled: dict[str, dict[str, list[Region]]] = {}
+    with tempfile.TemporaryDirectory(prefix="ft891-accept-precompile-") as tmp:
+        tmp_path = Path(tmp)
+        for patch_dir in sorted(patches_dir.iterdir()):
+            spec_path = patch_dir / "patch.toml"
+            if not patch_dir.is_dir() or not spec_path.is_file():
+                continue
+            spec = read_spec(spec_path)
+            if (
+                any(
+                    src.endswith(".c")
+                    for target in spec.targets.values()
+                    for place in target.places
+                    for src in place.sources
+                )
+                and not gcc_image
+            ):
+                continue
+            board_map: dict[str, list[Region]] = {}
+            for board, target in spec.targets.items():
+                work = tmp_path / f"{patch_dir.name}-{board}"
+                linked = link_target(target, spec.root, bindir, gcc_image, work)
+                board_map[board] = sorted(
+                    [*linked, *target.edits], key=lambda r: r.address
+                )
+            compiled[patch_dir.name] = board_map
+    return compiled
+
+
 def _run_work_items_parallel(
     items: Sequence[_WorkItem],
     *,
@@ -2151,13 +2357,25 @@ def _run_work_items_parallel(
     total_skipped = 0
     chunks_executed = 0
     all_ok = True
+    compiled_patches = _precompile_local_patches(gcc_image)
 
-    with concurrent.futures.ProcessPoolExecutor(
-        max_workers=worker_count,
-        mp_context=ctx,
-        initializer=_init_worker,
-        initargs=(stock_main, stock_panel, study_dir, flash_patches_dir, gcc_image),
-    ) as pool:
+    with (
+        tempfile.TemporaryDirectory(prefix="ft891-accept-snaps-") as snap_dir,
+        concurrent.futures.ProcessPoolExecutor(
+            max_workers=worker_count,
+            mp_context=ctx,
+            initializer=_init_worker,
+            initargs=(
+                stock_main,
+                stock_panel,
+                study_dir,
+                flash_patches_dir,
+                gcc_image,
+                Path(snap_dir),
+                compiled_patches,
+            ),
+        ) as pool,
+    ):
         future_to_item = {
             pool.submit(_run_work_item_worker, item, idx, verbosity): item
             for idx, item in enumerate(items)
@@ -2242,6 +2460,8 @@ def _init_worker(
     study_dir: Path,
     flash_patches_dir: Path | None,
     gcc_image: str | None,
+    snapshot_cache_dir: Path | None = None,
+    compiled_patches: dict[str, dict[str, list[Region]]] | None = None,
 ) -> None:
     global _WORKER_SESSION
     radiosim_mod = import_radiosim(study_dir)
@@ -2251,6 +2471,8 @@ def _init_worker(
         radiosim_mod=radiosim_mod,
         gcc_image=gcc_image,
         flash_patches_dir=flash_patches_dir,
+        snapshot_cache_dir=snapshot_cache_dir,
+        compiled_patches=compiled_patches,
     )
     set_active_session(_WORKER_SESSION)
     atexit.register(_close_worker_session)

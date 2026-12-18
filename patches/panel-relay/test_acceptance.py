@@ -82,27 +82,65 @@ class Metrics(c.Structure):
     ]
 
 
-def driver(core, tmp):
-    library = tmp / "relay.so"
-    subprocess.run(
-        [
-            os.environ.get("CC", "cc"),
-            "-std=c99",
-            "-O3",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fPIC",
-            "-shared",
-            f"-I{core}",
-            f"-I{core.parent / 'tests'}",
-            *(core / src for src in ("h8sx.c", "fram.c", "dsp_mock.c", "ft891_api.c")),
-            HERE / "wire.c",
-            "-o",
-            library,
-        ],
-        check=True,
+def driver(core, _tmp):
+    sources = (
+        *(
+            core / src
+            for src in (
+                "h8sx.h",
+                "fram.h",
+                "dsp_mock.h",
+                "ft891_board.h",
+                "ft891_api.h",
+            )
+        ),
+        *(
+            core / src
+            for src in (
+                "h8sx.c",
+                "fram.c",
+                "dsp_mock.c",
+                "ft891_board.c",
+                "ft891_api.c",
+            )
+        ),
+        core.parent / "tests" / "panel_bridge_timing.c",
+        HERE / "wire.c",
     )
+    h = hashlib.sha256()
+    for path in sources:
+        h.update(path.name.encode("ascii"))
+        h.update(b"\0")
+        h.update(path.read_bytes())
+    h.update(os.environ.get("CC", "cc").encode("ascii"))
+    cache_dir = Path(tempfile.gettempdir()) / "ft891-sim-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    library = cache_dir / f"panel-relay-{h.hexdigest()[:16]}.so"
+    if not library.exists():
+        tmp_out = cache_dir / f"panel-relay-{h.hexdigest()[:16]}.{os.getpid()}.so"
+        subprocess.run(
+            [
+                os.environ.get("CC", "cc"),
+                "-std=c99",
+                "-O3",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fPIC",
+                "-shared",
+                f"-I{core}",
+                f"-I{core.parent / 'tests'}",
+                *(
+                    core / src
+                    for src in ("h8sx.c", "fram.c", "dsp_mock.c", "ft891_api.c")
+                ),
+                HERE / "wire.c",
+                "-o",
+                tmp_out,
+            ],
+            check=True,
+        )
+        tmp_out.replace(library)
     lib = c.CDLL(str(library))
     lib.bridge_boot.argtypes = [c.c_char_p, c.c_char_p, c.c_size_t]
     lib.restart.argtypes = [c.c_int, c.c_uint, c.c_uint]

@@ -28,18 +28,24 @@ class ScanStack(RadioTestCase):
         self.assert_ram(0xFF901F, bytes(1))
         self.assert_ram(0xFF905D, bytes(1))
 
-    def setUp(self):
-        super().setUp()
-        # Distinct synthetic 5/10/20/50/100 W curves, not hardware settings.
-        fram = bytearray(self.sim.fram_bytes())
-        for band in range(12):
-            offset = 0x5A + 15 * band
-            fram[offset : offset + 15] = bytes(
-                [0xC0] * 3 + [0x90] * 3 + [0x60] * 3 + [0x40] * 3 + [0x20] * 3
-            )
-        fram[0xE3] = self.scale
-        self.sim.load_fram(bytes(fram))
-        self.power_cycle()
+    @classmethod
+    def stack_snapshot(cls, session):
+        def _seed_scan_fram(fram: bytearray) -> None:
+            # Distinct synthetic 5/10/20/50/100 W curves, not hardware settings.
+            for band in range(12):
+                offset = 0x5A + 15 * band
+                fram[offset : offset + 15] = bytes(
+                    [0xC0] * 3 + [0x90] * 3 + [0x60] * 3 + [0x40] * 3 + [0x20] * 3
+                )
+            fram[0xE3] = cls.scale
+
+        return session.boot_snapshot(
+            cls.patches,
+            cls.upstream_patches,
+            stock_panel=cls.stock_panel,
+            fram_transform=_seed_scan_fram,
+            cache_tag=f"swr-sweep-scan-scale-{cls.scale}",
+        )[0]
 
     def setup_vfo(self, setup):
         # A CAT command sent while boot is settling can be lost. Verify
