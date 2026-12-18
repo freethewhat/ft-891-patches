@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import tomllib
 import unittest
@@ -15,6 +14,7 @@ from tools.acceptance import (
     RadioTestCase,
     _apply_region_checked,
     patch_regions,
+    read_upstream_patch,
 )
 
 FIXTURES = Path(__file__).parents[2] / "tests/fixtures/fk-v1"
@@ -1212,15 +1212,6 @@ class ModeKeysStack:
     patches = FavoritesCATTests.patches
     upstream_patches = ("ft891_modekeys",)
 
-    @classmethod
-    def stack_snapshot(cls, session):
-        path = session.flash_patches_dir / "ft891_modekeys.patch.json"
-        if hashlib.sha256(path.read_bytes()).hexdigest() != (
-            "fa23f0e3a45d2681364d66c55d0798fa97335902ee4e25903c06a01f23970cb4"
-        ):
-            raise ValueError("expected modekeys from the data/891flash.toml revision")
-        return super().stack_snapshot(session)
-
 
 class ModeKeysCATTests(ModeKeysStack, OwnedLayout, RadioTestCase):
     def test_fk_keys_absent_with_community_modekeys(self):
@@ -1459,14 +1450,7 @@ class FavoritesCATStackTests(MultiLayout, EmbeddedMainStack, RadioTestCase):
             raise unittest.SkipTest(
                 "needs ft891_scope from the pinned 891flash revision"
             )
-        raw = path.read_bytes()
-        if (
-            hashlib.sha256(raw).hexdigest()
-            != "d3cf30e08302a36b897b13a05209b2b19b15077a1ac0302317909ff47fcec816"
-        ):
-            raise ValueError(
-                "unexpected scope fixture; use the data/891flash.toml revision"
-            )
+        raw = read_upstream_patch(path)
         scope = {"targets": {"main": json.loads(raw)["targets"]["main"]}}
         regions = patch_regions(scope, {"main": session.stock_main}, "scope")["main"]
         main, _ = session.build_stack(cls.patches, cls.upstream_patches)

@@ -171,6 +171,7 @@ jobs:
           git -C "$flash" fetch --depth 1 https://github.com/rwjblue/891flash.git "$revision"
           git -C "$flash" checkout --detach FETCH_HEAD
           git -C "$flash" rev-parse HEAD
+          python -m tools.acceptance --verify-flash-pin --flash-dir "$flash"
 
       - name: Verify stock archive SHA-256 and run dual-MCU acceptance shard ${{ matrix.shard }}
         env:

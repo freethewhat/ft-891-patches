@@ -1,0 +1,4 @@
+audience = "developer"
+section = "Changed"
+summary = "Expand data/891flash.toml to pin all seven community patches with version and SHA-256 checks, make read_upstream_patch fail closed, and verify the full pin in CI with python -m tools.acceptance --verify-flash-pin."
+links = ["https://github.com/rwjblue/ft-891-firmware-study/issues/655", "https://github.com/rwjblue/ft-891-patches/pull/182"]

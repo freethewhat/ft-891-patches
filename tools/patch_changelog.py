@@ -1,9 +1,9 @@
 """Check patch notes against local metadata, without the study checkout."""
 
 import argparse
-import tomllib
 from pathlib import Path
 
+from tools.acceptance import load_flash_pin
 from tools.changelog import read_fragments, render
 from tools.patchbuild import read_spec
 
@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def mod_ids() -> set[str]:
     paths = sorted((ROOT / "patches").glob("*/patch.toml"))
     local = {spec.parent.name for spec in paths}
-    metadata = tomllib.loads((ROOT / "data/891flash.toml").read_text(encoding="utf-8"))
-    ids = local | {key.removeprefix("ft891_") for key in metadata["recommended_sha256"]}
+    metadata = load_flash_pin()
+    ids = local | set(metadata["patches"].keys())
     # Historical notes retain the ID in use at publication time.
     for spec in paths:
         for alias in read_spec(spec).aliases:
