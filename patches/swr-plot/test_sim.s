@@ -60,6 +60,8 @@ _main:
 	bne .Lbad:16
 	mov.l #50200000, er0
 	mov.l er0, @tx_hz:24
+	mov.b #0x40, r0l            ; Menu 16-15 = ATAS selected (idle) must still plot
+	mov.b r0l, @atas:24
 	mov.b #3, r0l
 	mov.b r0l, @seq:24
 	mov.b #4, r0l
@@ -102,6 +104,16 @@ _main:
 	mov.b @buffer:24, r0l
 	cmp.b #15, r0l
 	bne .Lbad
+	; Queued ATAS tune (bit 7) must skip recording.
+	mov.l #50100000, er0
+	mov.l er0, @tx_hz:24
+	mov.b #0xc0, r0l
+	mov.b r0l, @atas:24
+	ticks 9
+	mov.b @buffer+20:24, r0l
+	bne .Lbad
+	sub.b r0l, r0l
+	mov.b r0l, @atas:24
 	mov.w @guard:24, r0
 	cmp.w #0xa55a, r0
 	bne .Lbad

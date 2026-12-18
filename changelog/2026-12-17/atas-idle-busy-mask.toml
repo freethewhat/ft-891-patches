@@ -1,0 +1,4 @@
+audience = "operator"
+section = "Fixed"
+summary = "With Menu 16-15 set to ATAS, CAT FK configuration (Menu Favorites 1.9.1), Quick Tune / SWR Sweep (TX Bus 0.4.1, SWR Sweep 0.4.1), SWR Hold 0.1.1, and Manual SWR Plot 0.1.2 no longer treat an idle ATAS selection as an active ATAS tune. Active, queued, or transmitting ATAS cycles still block them. Simulator tested."
+mods = ["menu-favorites", "quick-tune", "swr-hold", "swr-plot", "swr-sweep"]

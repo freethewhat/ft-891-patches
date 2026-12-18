@@ -145,7 +145,7 @@ conflict is declared, not that every combination has been tested.
 | [`function-pages`](function-pages/patch.toml) · [test](function-pages/bench-card.md) | `0.6.0` | Simulator tested | MAIN: 1826 | 8 | 0 | key-bus, lifecycle-bus | — |
 | [`key-bus`](key-bus/patch.toml) · [test](key-bus/bench-card.md) | `1.1.0` | Simulator tested | MAIN: 1140 | 1 | 0 | — | — |
 | [`lifecycle-bus`](lifecycle-bus/patch.toml) · [test](lifecycle-bus/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 158 | 2 | 0 | — | — |
-| [`menu-favorites`](menu-favorites/patch.toml) · [test](menu-favorites/bench-card.md) | `1.9.0` | Simulator tested | MAIN: 5224 | 10 | 4 | key-bus, display-bus | — |
+| [`menu-favorites`](menu-favorites/patch.toml) · [test](menu-favorites/bench-card.md) | `1.9.1` | Simulator tested | MAIN: 5224 | 10 | 4 | key-bus, display-bus | — |
 | [`mode-select`](mode-select/patch.toml) · [test](mode-select/bench-card.md) | `0.2.0` | Simulator tested | MAIN: 754 | 1 | 0 | key-bus | — |
 | [`panel-relay`](panel-relay/patch.toml) · [test](panel-relay/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 258 | 0 | 0 | — | — |
 | [`profiles`](profiles/patch.toml) · [test](profiles/bench-card.md) | `0.3.1` | Simulator tested | MAIN: 1540 | 7 | 848 | function-pages | — |
@@ -154,12 +154,12 @@ conflict is declared, not that every combination has been tested.
 | [`scratch-bus`](scratch-bus/patch.toml) · [test](scratch-bus/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 322 | 104 | 0 | lifecycle-bus | — |
 | [`shift-multi`](shift-multi/patch.toml) · [test](shift-multi/bench-card.md) | `0.4.0` | Simulator tested | MAIN: 1760 | 7 | 3 | key-bus | — |
 | [`softkey-pages`](softkey-pages/patch.toml) · [test](softkey-pages/bench-card.md) | `2.0.0` | Simulator tested | MAIN: 5069 | 92 | 112 | key-bus | modekeys |
-| [`swr-hold`](swr-hold/patch.toml) · [test](swr-hold/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 520 | 10 | 0 | badge-bus, swr-meter | — |
+| [`swr-hold`](swr-hold/patch.toml) · [test](swr-hold/bench-card.md) | `0.1.1` | Simulator tested | MAIN: 520 | 10 | 0 | badge-bus, swr-meter | — |
 | [`swr-meter`](swr-meter/patch.toml) · [test](swr-meter/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 104 | 0 | 0 | — | — |
-| [`swr-plot`](swr-plot/patch.toml) · [test](swr-plot/bench-card.md) | `0.1.1` | Simulator tested | MAIN: 750 | 4 | 0 | key-bus, function-pages, lifecycle-bus, scratch-bus, swr-meter, swr-replay | — |
+| [`swr-plot`](swr-plot/patch.toml) · [test](swr-plot/bench-card.md) | `0.1.2` | Simulator tested | MAIN: 750 | 4 | 0 | key-bus, function-pages, lifecycle-bus, scratch-bus, swr-meter, swr-replay | — |
 | [`swr-replay`](swr-replay/patch.toml) · [test](swr-replay/bench-card.md) | `0.3.0` | Simulator tested | PANEL: 1794 | 0 | 0 | — | — |
-| [`swr-sweep`](swr-sweep/patch.toml) · [test](swr-sweep/bench-card.md) | `0.4.0` | Simulator tested | MAIN: 3035 | 52 | 0 | key-bus, function-pages, lifecycle-bus, scratch-bus, swr-meter, swr-replay, tx-bus | — |
-| [`tx-bus`](tx-bus/patch.toml) · [test](tx-bus/bench-card.md) | `0.4.0` | Simulator tested | MAIN: 1052 | 6 | 0 | — | — |
+| [`swr-sweep`](swr-sweep/patch.toml) · [test](swr-sweep/bench-card.md) | `0.4.1` | Simulator tested | MAIN: 3035 | 52 | 0 | key-bus, function-pages, lifecycle-bus, scratch-bus, swr-meter, swr-replay, tx-bus | — |
+| [`tx-bus`](tx-bus/patch.toml) · [test](tx-bus/bench-card.md) | `0.4.1` | Simulator tested | MAIN: 1052 | 6 | 0 | — | — |
 
 ### MAIN bus consumers
 

@@ -505,14 +505,17 @@ class CatAtasTuneWithFavoritesTests(_AtasHelpers, RadioTestCase):
         self.assert_cat("AI;", "AI0;")
         self.assert_cat("FK01C,00;", "FK01C,00,FAV,", prefix=True)
         self._ready()
+        # Menu 16-15 = ATAS sets 0xFF2054 bit 6 while idle; FK must still succeed.
+        self.assertTrue(self._u8(ATAS_FLAGS) & 0x40)
+        self.assert_cat("FK01C,00;", "FK01C,00,FAV,", prefix=True)
         self.assert_cat("AC002;", "", wait_ms=20)
         self._assert_started()
+        # While an ATAS tune is active (bit 5), FK must refuse as BUSY.
+        self.assert_cat("FK01C,00;", "FK01E,BUSY;")
         self.assert_cat("AC000;", "", wait_ms=20)
         self.assertEqual(self._u8(ATAS_SEQ), 8)
         self._wait_idle(timeout_ms=3000)
-        # Menu Favorites 1.x treats 0xFF2054 bit 6 (set while ATAS is the
-        # selected tuner) as busy, so FK is checked with ATAS deselected.
-        self._select("external, no tuner")
+        self.assertTrue(self._u8(ATAS_FLAGS) & 0x40)
         self.assert_cat("FK01C,00;", "FK01C,00,FAV,", prefix=True)
         self.assert_cat("AC;", "AC000;")
         self.assert_wdt_healthy()

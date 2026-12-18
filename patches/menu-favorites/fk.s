@@ -531,8 +531,9 @@ fk_idle:
 	mov.b @wait_tuner_flags:24, r0l
 	and.b #0xc0, r0l
 	bne .Lnot_idle
+	; Bit 6 is Menu 16-15 = ATAS selected; bits 7/5/4 are queued/active/TX.
 	mov.b @atas_active_and_tx_flags:24, r0l
-	and.b #0x70, r0l
+	and.b #0xb0, r0l
 	bne .Lnot_idle
 	btst #0, @vfo_temp_and_tx_flags:24
 	bne .Lnot_idle

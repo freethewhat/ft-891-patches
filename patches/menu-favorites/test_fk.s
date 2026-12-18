@@ -244,6 +244,10 @@ fk_failed:
 	.asciz "FK01W,FAV,A,FUNC:00;", "FK01E,SAVE;"
 	.asciz "FK01R,FAV,A;", "FK01V,FAV,A,FUNC:10;"
 	.byte 0
+fk_atas_idle:
+	.asciz "FK01C,00;", "FK01C,00,FAV,007,01;"
+	.asciz "FK01R,FAV,A;", "FK01V,FAV,A,FUNC:10;"
+	.byte 0
 
 	.text
 	.align 2
@@ -455,6 +459,15 @@ test_fk:
 	reject_busy dvs_status_flags, 6
 	reject_busy dvs_status_flags, 7
 	reject_busy cw_spot_flags, 2
+	reject_busy atas_active_and_tx_flags, 4
+	reject_busy atas_active_and_tx_flags, 5
+	reject_busy atas_active_and_tx_flags, 7
+	; Bit 6 is Menu 16-15 = ATAS selected while idle; must not block FK.
+	bset #6, @atas_active_and_tx_flags:24
+	mov.l #fk_atas_idle, er4
+	bsr .Lcases:16
+	bne .Lfk_bad:16
+	bclr #6, @atas_active_and_tx_flags:24
 	; Pending mod request, before the next sequencer poll.
 	mov.l #0x54015301, er0
 	mov.l er0, @tx_abi:24

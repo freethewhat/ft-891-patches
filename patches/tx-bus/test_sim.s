@@ -134,6 +134,34 @@ _main:
 	jsr @tx_call:24
 	cmp.w #0, r0
 	bne .Lbad
+
+	; 0xFF2054 bit 6 (ATAS selected, idle) allows start and poll; bit 7 (queued) aborts/blocks.
+	mov.b #0x40, r0l
+	mov.b r0l, @atas_active_and_tx_flags:24
+	mov.b #1, r0l
+	mov.b r0l, @held_keys:24
+	mov.w #0x0101, r0
+	jsr @tx_call:24
+	cmp.b #1, r0l
+	bne .Lbad
+	jsr @_txb_seq_poll:24
+	mov.w #0x0100, r0
+	jsr @tx_call:24
+	cmp.b #3, r0l
+	bne .Lbad
+	mov.b #0xc0, r0l
+	mov.b r0l, @atas_active_and_tx_flags:24
+	jsr @_txb_seq_poll:24
+	mov.w #0x0100, r0
+	jsr @tx_call:24
+	cmp.b #0, r0l
+	bne .Lbad
+	mov.w #0x0101, r0
+	jsr @tx_call:24
+	cmp.b #0, r0l
+	bne .Lbad
+	sub.b r0l, r0l
+	mov.b r0l, @atas_active_and_tx_flags:24
 	sub.l er0, er0
 	rts
 .Lbad:

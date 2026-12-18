@@ -125,8 +125,37 @@ _main:
 	put swr_flags, 0
 	put wait_flags, 0
 	put phdr, 0
+	put seq, 0
 	tick 1
 	expect 0, 0
+	; Bit 6 (Menu 16-15 = ATAS selected, idle) must still record; bit 7 (queued) must not.
+	put atas, 64
+	put wait_flags, 128
+	put seq, 3
+	put phdr, 4
+	tick 1
+	tick 30
+	put reflected, 27
+	call _meter
+	put phdr, 0
+	put wait_flags, 0
+	put seq, 0
+	tick 1
+	expect 0, 0xc0535752, 0xc0312e35
+	put atas, 128
+	put wait_flags, 128
+	put seq, 3
+	put phdr, 4
+	tick 1
+	tick 30
+	put reflected, 27
+	call _meter
+	put phdr, 0
+	put wait_flags, 0
+	put seq, 0
+	tick 1
+	expect 0, 0
+	put atas, 0
 	sub.l er0, er0
 	rts
 .Lfail:
