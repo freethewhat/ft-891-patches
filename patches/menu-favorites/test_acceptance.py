@@ -1216,7 +1216,7 @@ class ModeKeysStack:
     def stack_snapshot(cls, session):
         path = session.flash_patches_dir / "ft891_modekeys.patch.json"
         if hashlib.sha256(path.read_bytes()).hexdigest() != (
-            "9022dd356db94a89a3f5262aec332da8c115b346105c98ff1df569bb739f426a"
+            "fa23f0e3a45d2681364d66c55d0798fa97335902ee4e25903c06a01f23970cb4"
         ):
             raise ValueError("expected modekeys from the data/891flash.toml revision")
         return super().stack_snapshot(session)
@@ -1291,16 +1291,20 @@ class ModeKeysCATTests(ModeKeysStack, OwnedLayout, RadioTestCase):
         self.assert_cat("FK01W,MODEKEYS,SSBC,FUNC:10;", "FK01E,BUSY;")
         self.long_hold("B")
         self.assert_ram(MAIN_SOFT_KEY_ASSIGNMENTS, bytes((9, 18, 8, 1)))
-        self.assert_fram(0x5602, bytes((9, 13, 8)))
+        # modekeys 1.1 persists an in-mode F-LIST edit to FRAM immediately.
+        self.assert_fram(0x5602, bytes((9, 18, 8)))
+        self.power_cycle()
+        self.assert_softkeys("SFT", "MOX", "NB", board="panel")
+        self.assert_ram(MAIN_SOFT_KEY_ASSIGNMENTS, bytes((9, 18, 8, 1)))
         writes = self.sim.status().fram_write_count
         stock = self.fram(FRAM_KEYS, 4)
         self.assert_cat("FK01R,MODEKEYS,SSBB;", "FK01V,MODEKEYS,SSBB,FUNC:18;")
-        self.assert_cat("FK01W,MODEKEYS,SSBB,FUNC:18;", "FK01E,SAVE;")
+        self.assert_cat("FK01W,MODEKEYS,SSBB,FUNC:18;", "FK01V,MODEKEYS,SSBB,FUNC:18;")
         self.assert_cat("FK01W,MODEKEYS,SSBA,FUNC:09;", "FK01V,MODEKEYS,SSBA,FUNC:09;")
         self.assertEqual(self.sim.status().fram_write_count, writes)
         self.assert_cat("FK01W,MODEKEYS,CWC,FUNC:03;", "FK01V,MODEKEYS,CWC,FUNC:03;")
         self.assert_softkeys("SFT", "MOX", "NB", board="panel")
-        self.assert_fram(0x5602, bytes((9, 13, 8, 9, 13, 3)))
+        self.assert_fram(0x5602, bytes((9, 18, 8, 9, 13, 3)))
         self.assert_cat("FK01W,MODEKEYS,SSBC,FUNC:10;", "FK01V,MODEKEYS,SSBC,FUNC:10;")
         self.assert_fram(0x5602, bytes((9, 18, 10, 9, 13, 3)))
         self.assert_fram(FRAM_KEYS, stock)

@@ -1,0 +1,5 @@
+audience = "operator"
+section = "Fixed"
+summary = "Menu Favorites 1.9.2 adds CAT FK v1 support for community modekeys 1.1 (which fixes in-mode soft-key edits lost across power-off without a mode change) alongside modekeys 1.0, keeping modekeys 1.1 shadow RAM in sync on active-class FK writes."
+mods = ["menu-favorites"]
+links = ["https://github.com/fventuri/891flash/pull/21"]
