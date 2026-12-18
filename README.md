@@ -44,11 +44,13 @@ all checkouts. No private repository access is needed.
 
 ### Include the community patches
 
-Full acceptance and the Stage 2D kit use the **fork revision and patch file
-hashes** in [data/891flash.toml](data/891flash.toml), not necessarily upstream
-`main` or the latest release. Use the exact commit, not the moving branch. The
-hashes check the consumed patch files, not the whole flasher. Use a fresh checkout;
-these commands don't switch an existing one:
+Full acceptance and the Stage 2D kit use the **fork revision, versions, and
+patch file hashes** for all 7 community patches in
+[data/891flash.toml](data/891flash.toml), not necessarily upstream `main` or the
+latest release. Use the exact commit, not the moving branch. The pin fails closed
+on any unpinned file, SHA-256 mismatch, or JSON version mismatch for consumed
+patch files, not the whole flasher. Use a fresh checkout; these commands don't
+switch an existing one:
 
 ```sh
 export FT891_FLASH_DIR="$(mktemp -d)/891flash"
@@ -56,6 +58,7 @@ revision=$(mise exec -- python -c 'import tomllib; print(tomllib.load(open("data
 git init "$FT891_FLASH_DIR"
 git -C "$FT891_FLASH_DIR" fetch --depth 1 https://github.com/rwjblue/891flash.git "$revision"
 git -C "$FT891_FLASH_DIR" checkout --detach FETCH_HEAD
+mise exec -- python -m tools.acceptance --verify-flash-pin --flash-dir "$FT891_FLASH_DIR"
 
 ZIP="$HOME/Downloads/FT-891_Firmware_Update_2022_12.zip"
 mise -E h8 run test-acceptance --zip "$ZIP"

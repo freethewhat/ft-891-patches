@@ -28,6 +28,9 @@ from tools.acceptance import (
     OP_OFF_SUB_TEXT_LINE,
     OP_OFF_TOAST_CENTER,
     PANEL_OP_PAYLOAD_BASE,
+    UPSTREAM_PATCHES,
+    UPSTREAM_PATCHES_BY_FILE,
+    UPSTREAM_RECOMMENDED,
     AcceptanceSession,
     EmbeddedMainStack,
     RadioTestCase,
@@ -44,11 +47,16 @@ from tools.acceptance import (
     discover_acceptance_modules,
     discover_flash_patches_dir,
     lcd_region_diff_count,
+    load_flash_pin,
     load_menu_id_tables,
     parse_jobs,
     parse_shard,
     read_upstream_patch,
     set_active_session,
+    verify_flash_pin_dir,
+)
+from tools.acceptance import (
+    main as acceptance_main,
 )
 from tools.ci_acceptance_scope import classify_acceptance_scope, parse_nul_paths
 from tools.patchbuild import Region
@@ -331,34 +339,52 @@ class AcceptanceHarnessOfflineTests(unittest.TestCase):
                     for board, image in stock.items()
                 }
                 path = root / f"{name}.patch.json"
-                path.write_text(json.dumps({"targets": targets}))
-                return path, targets
+                raw = json.dumps({"version": "1.0", "targets": targets}).encode("utf-8")
+                path.write_bytes(raw)
+                return path, targets, hashlib.sha256(raw).hexdigest()
 
-            write("first", 0)
-            path, targets = write("second", 1)
+            _, _, first_sha = write("first", 0)
+            path, targets, second_sha = write("second", 1)
+            fake_patches = {
+                "first": {
+                    "file": "first.patch.json",
+                    "version": "1.0",
+                    "sha256": first_sha,
+                },
+                "second": {
+                    "file": "second.patch.json",
+                    "version": "1.0",
+                    "sha256": second_sha,
+                },
+            }
 
             def stack():
                 return session.build_stack(upstream_patches=("first", "second"))
 
-            self.assertEqual(stack(), (b"!!c", b"!!z"))
-            for board in stock:
-                for field, value, error in (
-                    ("base_size", 4, "expected 4 bytes"),
-                    ("base_sha256", "0" * 64, "SHA-256 mismatch"),
-                    ("base_size", None, "stock fingerprint"),
-                    ("base_sha256", None, "stock fingerprint"),
-                ):
-                    with self.subTest(board=board, field=field, value=value):
-                        bad = targets[board].copy()
-                        if value is None:
-                            del bad[field]
-                        else:
-                            bad[field] = value
-                        path.write_text(
-                            json.dumps({"targets": {**targets, board: bad}})
-                        )
-                        with self.assertRaisesRegex(ValueError, error):
-                            stack()
+            with patch.dict(FLASH_PIN["patches"], fake_patches, clear=True):
+                self.assertEqual(stack(), (b"!!c", b"!!z"))
+                for board in stock:
+                    for field, value, error in (
+                        ("base_size", 4, "expected 4 bytes"),
+                        ("base_sha256", "0" * 64, "SHA-256 mismatch"),
+                        ("base_size", None, "stock fingerprint"),
+                        ("base_sha256", None, "stock fingerprint"),
+                    ):
+                        with self.subTest(board=board, field=field, value=value):
+                            bad = targets[board].copy()
+                            if value is None:
+                                del bad[field]
+                            else:
+                                bad[field] = value
+                            mutated = json.dumps(
+                                {"version": "1.0", "targets": {**targets, board: bad}}
+                            ).encode("utf-8")
+                            path.write_bytes(mutated)
+                            fake_patches["second"]["sha256"] = hashlib.sha256(
+                                mutated
+                            ).hexdigest()
+                            with self.assertRaisesRegex(ValueError, error):
+                                stack()
 
     def test_lcd_region_diff_count(self) -> None:
         a = bytearray(LCD_FB_SIZE)
@@ -392,30 +418,209 @@ class AcceptanceHarnessOfflineTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "No 891flash patches"):
                     discover_flash_patches_dir(root / "missing")
 
+    def test_flash_pin_schema_and_fail_closed_loader(self) -> None:
+        self.assertEqual(FLASH_PIN["repo"], "rwjblue/891flash")
+        self.assertRegex(FLASH_REVISION, r"^[0-9a-f]{40}$")
+        self.assertEqual(
+            set(UPSTREAM_PATCHES),
+            {
+                "voltmeter",
+                "bandupdown",
+                "quickdial_fine",
+                "waitdefer",
+                "modekeys",
+                "ifshift_preserve",
+                "scope",
+            },
+        )
+        self.assertEqual(
+            UPSTREAM_RECOMMENDED,
+            ("ft891_voltmeter", "ft891_bandupdown", "ft891_quickdial_fine"),
+        )
+        for patch_id, entry in UPSTREAM_PATCHES.items():
+            self.assertRegex(entry["file"], r"^ft891_[a-z0-9_-]+\.patch\.json$")
+            self.assertRegex(entry["version"], r"^\d+\.\d+(?:\.\d+)?$")
+            self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(UPSTREAM_PATCHES_BY_FILE[entry["file"]]["id"], patch_id)
+
+        valid = (
+            'repo = "rwjblue/891flash"\n'
+            f'revision = "{"a" * 40}"\n'
+            'recommended = ["voltmeter"]\n'
+            "[patches.voltmeter]\n"
+            'file = "ft891_voltmeter.patch.json"\n'
+            'version = "1.0"\n'
+            f'sha256 = "{"0" * 64}"\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_path = Path(tmp) / "891flash.toml"
+            pin_path.write_text(valid, encoding="utf-8")
+            loaded = load_flash_pin(pin_path)
+            self.assertEqual(loaded["recommended"], ["voltmeter"])
+
+            bad_cases = [
+                (
+                    valid.replace(
+                        'repo = "rwjblue/891flash"', 'repo = "other/891flash"'
+                    ),
+                    "repo must be",
+                ),
+                (
+                    valid.replace("a" * 40, "main"),
+                    "40-char lowercase hex",
+                ),
+                (
+                    valid.replace('recommended = ["voltmeter"]', "recommended = []"),
+                    "non-empty array",
+                ),
+                (
+                    valid.replace(
+                        'recommended = ["voltmeter"]', 'recommended = ["missing"]'
+                    ),
+                    "must reference a key",
+                ),
+                (
+                    valid.replace(
+                        'recommended = ["voltmeter"]',
+                        'recommended = ["voltmeter", "voltmeter"]',
+                    ),
+                    "duplicate recommended",
+                ),
+                (
+                    valid.replace("[patches.voltmeter]", "[patches.ft891_voltmeter]"),
+                    "invalid patch ID",
+                ),
+                (
+                    valid.replace("ft891_voltmeter.patch.json", "../escape.patch.json"),
+                    r"\.file must match",
+                ),
+                (
+                    valid.replace('version = "1.0"', 'version = "v1"'),
+                    r"\.version must match",
+                ),
+                (
+                    valid.replace("0" * 64, "ABCDEF" + "0" * 58),
+                    "64 lowercase hex",
+                ),
+                (
+                    valid
+                    + "[patches.dup]\n"
+                    + 'file = "ft891_voltmeter.patch.json"\n'
+                    + 'version = "1.0"\n'
+                    + f'sha256 = "{"1" * 64}"\n',
+                    "duplicate patch file",
+                ),
+                (
+                    valid + "[recommended_sha256]\n",
+                    "unexpected keys",
+                ),
+            ]
+            for content, pattern in bad_cases:
+                with self.subTest(pattern=pattern):
+                    pin_path.write_text(content, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        load_flash_pin(pin_path)
+
     def test_pinned_upstream_bytes_checked_before_parsing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "ft891_quickdial_fine.patch.json"
-            raw = b"{}"
+            root = Path(tmp)
+            path = root / "ft891_quickdial_fine.patch.json"
+            raw = b'{"version": "1.4"}'
             path.write_bytes(raw)
-            self.assertRegex(FLASH_REVISION, r"^[A-Za-z0-9._][A-Za-z0-9._/-]*$")
-            for digest in FLASH_PIN["recommended_sha256"].values():
-                self.assertRegex(digest, r"^[0-9a-f]{64}$")
             session = AcceptanceSession(
                 stock_main=b"a",
                 stock_panel=b"b",
                 radiosim_mod=_FakeRadioSimModule,
-                flash_patches_dir=path.parent,
+                flash_patches_dir=root,
             )
             with self.assertRaisesRegex(ValueError, "patch SHA-256 mismatch"):
                 session.build_stack(upstream_patches=("ft891_quickdial_fine",))
-            with patch.dict(
-                FLASH_PIN["recommended_sha256"],
-                {"ft891_quickdial_fine": hashlib.sha256(raw).hexdigest()},
-            ):
+
+            # Unpinned filename must fail closed even if valid JSON exists.
+            unpinned = root / "ft891_unknown.patch.json"
+            unpinned.write_bytes(b'{"version": "1.0"}')
+            with self.assertRaisesRegex(ValueError, "unpinned upstream patch"):
+                read_upstream_patch(unpinned)
+
+            # Matching SHA-256 + matching version succeeds.
+            entry = {
+                "file": "ft891_quickdial_fine.patch.json",
+                "version": "1.4",
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+            with patch.dict(FLASH_PIN["patches"], {"quickdial_fine": entry}):
                 self.assertEqual(read_upstream_patch(path), raw)
                 path.write_bytes(raw + b"\n")
                 with self.assertRaisesRegex(ValueError, "patch SHA-256 mismatch"):
                     read_upstream_patch(path)
+
+            # Matching SHA-256 but mismatched JSON version must fail closed.
+            bad_ver_raw = b'{"version": "9.9"}'
+            path.write_bytes(bad_ver_raw)
+            bad_ver_entry = {
+                "file": "ft891_quickdial_fine.patch.json",
+                "version": "1.4",
+                "sha256": hashlib.sha256(bad_ver_raw).hexdigest(),
+            }
+            with patch.dict(FLASH_PIN["patches"], {"quickdial_fine": bad_ver_entry}):
+                with self.assertRaisesRegex(ValueError, "patch version mismatch"):
+                    read_upstream_patch(path)
+
+    def test_verify_flash_pin_dir_and_cli_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp) / "891flash"
+            patches_dir = repo_root / "patches"
+            patches_dir.mkdir(parents=True)
+
+            alpha_raw = b'{"version": "1.0", "targets": {}}'
+            beta_raw = b'{"version": "2.3", "targets": {}}'
+            (patches_dir / "ft891_alpha.patch.json").write_bytes(alpha_raw)
+            (patches_dir / "ft891_beta.patch.json").write_bytes(beta_raw)
+            custom_pin = {
+                "repo": "rwjblue/891flash",
+                "revision": "b" * 40,
+                "recommended": ["alpha"],
+                "patches": {
+                    "alpha": {
+                        "file": "ft891_alpha.patch.json",
+                        "version": "1.0",
+                        "sha256": hashlib.sha256(alpha_raw).hexdigest(),
+                    },
+                    "beta": {
+                        "file": "ft891_beta.patch.json",
+                        "version": "2.3",
+                        "sha256": hashlib.sha256(beta_raw).hexdigest(),
+                    },
+                },
+            }
+
+            # Accepts both repo root (with patches/ subdir) and direct patches/ dir.
+            self.assertEqual(
+                verify_flash_pin_dir(repo_root, pin=custom_pin),
+                ["ft891_alpha.patch.json", "ft891_beta.patch.json"],
+            )
+            self.assertEqual(
+                verify_flash_pin_dir(patches_dir, pin=custom_pin),
+                ["ft891_alpha.patch.json", "ft891_beta.patch.json"],
+            )
+
+            # CLI --verify-flash-pin mode succeeds without stock firmware.
+            with patch.dict(FLASH_PIN, custom_pin, clear=True):
+                rc = acceptance_main(
+                    ["--verify-flash-pin", "--flash-dir", str(repo_root)]
+                )
+            self.assertEqual(rc, 0)
+
+            # Missing pinned file fails closed.
+            (patches_dir / "ft891_beta.patch.json").unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "missing pinned upstream"):
+                verify_flash_pin_dir(repo_root, pin=custom_pin)
+
+            with patch.dict(FLASH_PIN, custom_pin, clear=True):
+                rc_bad = acceptance_main(
+                    ["--verify-flash-pin", "--flash-dir", str(repo_root)]
+                )
+            self.assertEqual(rc_bad, 2)
 
     def test_radio_test_case_assertions_with_fake_sim(self) -> None:
         session = AcceptanceSession(

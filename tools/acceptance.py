@@ -24,6 +24,7 @@ import io
 import json
 import multiprocessing
 import os
+import re
 import sys
 import tempfile
 import time
@@ -45,9 +46,132 @@ from tools.patchbuild import (
     read_spec,
 )
 
-FLASH_PIN = tomllib.loads((ROOT / "data/891flash.toml").read_text(encoding="utf-8"))
+FLASH_PIN_PATH = ROOT / "data/891flash.toml"
+_FLASH_PIN_REPO = "rwjblue/891flash"
+_FLASH_PIN_TOP_KEYS = frozenset({"repo", "revision", "recommended", "patches"})
+_FLASH_PIN_PATCH_KEYS = frozenset({"file", "version", "sha256"})
+_FLASH_PIN_REV_RE = re.compile(r"^[0-9a-f]{40}$")
+_FLASH_PIN_ID_RE = re.compile(r"^[a-z0-9_-]+$")
+_FLASH_PIN_FILE_RE = re.compile(r"^ft891_[a-z0-9_-]+\.patch\.json$")
+_FLASH_PIN_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+_FLASH_PIN_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def load_flash_pin(path: Path = FLASH_PIN_PATH) -> dict[str, Any]:
+    """Load and validate data/891flash.toml."""
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: expected TOML table")
+    extra_top = set(raw) - _FLASH_PIN_TOP_KEYS
+    missing_top = _FLASH_PIN_TOP_KEYS - set(raw)
+    if missing_top:
+        raise ValueError(
+            f"{path}: missing required keys: {', '.join(sorted(missing_top))}"
+        )
+    if extra_top:
+        raise ValueError(f"{path}: unexpected keys: {', '.join(sorted(extra_top))}")
+
+    repo = raw["repo"]
+    if repo != _FLASH_PIN_REPO:
+        raise ValueError(f"{path}: repo must be {_FLASH_PIN_REPO!r}, got {repo!r}")
+
+    revision = raw["revision"]
+    if not isinstance(revision, str) or not _FLASH_PIN_REV_RE.fullmatch(revision):
+        raise ValueError(
+            f"{path}: revision must be a 40-char lowercase hex commit SHA, got {revision!r}"
+        )
+
+    patches_raw = raw["patches"]
+    if not isinstance(patches_raw, dict) or not patches_raw:
+        raise ValueError(f"{path}: [patches] must be a non-empty table")
+
+    patches: dict[str, dict[str, str]] = {}
+    seen_files: set[str] = set()
+    for patch_id, entry in patches_raw.items():
+        if (
+            not isinstance(patch_id, str)
+            or not _FLASH_PIN_ID_RE.fullmatch(patch_id)
+            or patch_id.startswith("ft891_")
+        ):
+            raise ValueError(
+                f"{path}: invalid patch ID {patch_id!r} (expected catalog ID without 'ft891_' prefix)"
+            )
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: [patches.{patch_id}] must be a table")
+        missing_keys = _FLASH_PIN_PATCH_KEYS - set(entry)
+        extra_keys = set(entry) - _FLASH_PIN_PATCH_KEYS
+        if missing_keys:
+            raise ValueError(
+                f"{path}: [patches.{patch_id}] missing keys: {', '.join(sorted(missing_keys))}"
+            )
+        if extra_keys:
+            raise ValueError(
+                f"{path}: [patches.{patch_id}] unexpected keys: {', '.join(sorted(extra_keys))}"
+            )
+
+        filename = entry["file"]
+        if not isinstance(filename, str) or not _FLASH_PIN_FILE_RE.fullmatch(filename):
+            raise ValueError(
+                f"{path}: [patches.{patch_id}].file must match ^ft891_[a-z0-9_-]+\\.patch\\.json$, got {filename!r}"
+            )
+        if filename in seen_files:
+            raise ValueError(
+                f"{path}: duplicate patch file {filename!r} in [patches.{patch_id}]"
+            )
+        seen_files.add(filename)
+
+        version = entry["version"]
+        if not isinstance(version, str) or not _FLASH_PIN_VERSION_RE.fullmatch(version):
+            raise ValueError(
+                f"{path}: [patches.{patch_id}].version must match ^\\d+\\.\\d+(?:\\.\\d+)?$, got {version!r}"
+            )
+
+        sha256 = entry["sha256"]
+        if not isinstance(sha256, str) or not _FLASH_PIN_SHA256_RE.fullmatch(sha256):
+            raise ValueError(
+                f"{path}: [patches.{patch_id}].sha256 must be 64 lowercase hex chars, got {sha256!r}"
+            )
+
+        patches[patch_id] = {
+            "file": filename,
+            "version": version,
+            "sha256": sha256,
+        }
+
+    recommended_raw = raw["recommended"]
+    if not isinstance(recommended_raw, list) or not recommended_raw:
+        raise ValueError(f"{path}: recommended must be a non-empty array of patch IDs")
+    seen_recommended: set[str] = set()
+    recommended: list[str] = []
+    for item in recommended_raw:
+        if not isinstance(item, str) or item not in patches:
+            raise ValueError(
+                f"{path}: recommended entry {item!r} must reference a key in [patches]"
+            )
+        if item in seen_recommended:
+            raise ValueError(f"{path}: duplicate recommended entry {item!r}")
+        seen_recommended.add(item)
+        recommended.append(item)
+
+    return {
+        "repo": repo,
+        "revision": revision,
+        "recommended": recommended,
+        "patches": patches,
+    }
+
+
+FLASH_PIN = load_flash_pin()
 FLASH_REVISION = FLASH_PIN["revision"]
-UPSTREAM_RECOMMENDED = tuple(FLASH_PIN["recommended_sha256"])
+UPSTREAM_PATCHES: dict[str, dict[str, str]] = FLASH_PIN["patches"]
+UPSTREAM_PATCHES_BY_FILE: dict[str, dict[str, str]] = {
+    entry["file"]: {"id": patch_id, **entry}
+    for patch_id, entry in UPSTREAM_PATCHES.items()
+}
+UPSTREAM_RECOMMENDED = tuple(
+    UPSTREAM_PATCHES[patch_id]["file"].removesuffix(".patch.json")
+    for patch_id in FLASH_PIN["recommended"]
+)
 
 FLASH_SIZE = 393216  # 384 KiB H8SX/1653 flash
 LCD_W = 160
@@ -470,16 +594,60 @@ def discover_flash_patches_dir(explicit: Path | None = None) -> Path | None:
     return None
 
 
-def read_upstream_patch(path: Path) -> bytes:
-    """Verify the exact bytes consumed, including from a patches-only export."""
-    raw = path.read_bytes()
-    name = path.name.removesuffix(".patch.json")
-    expected = FLASH_PIN["recommended_sha256"].get(name)
-    if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+def read_upstream_patch(path: Path, *, pin: dict[str, Any] | None = None) -> bytes:
+    """Verify exact bytes and JSON version of a pinned upstream patch (fail closed)."""
+    active_pin = FLASH_PIN if pin is None else pin
+    revision = active_pin["revision"]
+    by_file = {entry["file"]: entry for entry in active_pin["patches"].values()}
+    entry = by_file.get(path.name)
+    if entry is None:
         raise ValueError(
-            f"{path}: patch SHA-256 mismatch; use rwjblue/891flash at {FLASH_REVISION}"
+            f"{path}: unpinned upstream patch {path.name!r}; "
+            f"pin it in data/891flash.toml at {revision}"
+        )
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+        raise ValueError(
+            f"{path}: patch SHA-256 mismatch; use rwjblue/891flash at {revision}"
+        )
+    try:
+        doc = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path}: invalid upstream patch JSON") from exc
+    if not isinstance(doc, dict) or doc.get("version") != entry["version"]:
+        got_version = doc.get("version") if isinstance(doc, dict) else None
+        raise ValueError(
+            f"{path}: patch version mismatch (got {got_version!r}, "
+            f"expected {entry['version']!r}); use rwjblue/891flash at {revision}"
         )
     return raw
+
+
+def verify_flash_pin_dir(
+    flash_patches_dir: Path, *, pin: dict[str, Any] | None = None
+) -> list[str]:
+    """Verify every pinned upstream patch exists with matching SHA-256 and JSON version."""
+    active_pin = FLASH_PIN if pin is None else pin
+    if not flash_patches_dir.is_dir():
+        raise FileNotFoundError(
+            f"891flash patches directory not found: {flash_patches_dir}"
+        )
+    patches_dir = (
+        flash_patches_dir / "patches"
+        if (flash_patches_dir / "patches").is_dir()
+        else flash_patches_dir
+    )
+    verified: list[str] = []
+    for entry in active_pin["patches"].values():
+        patch_path = patches_dir / entry["file"]
+        if not patch_path.is_file():
+            raise FileNotFoundError(
+                f"missing pinned upstream patch {entry['file']!r} in {patches_dir}; "
+                f"use rwjblue/891flash at {active_pin['revision']}"
+            )
+        read_upstream_patch(patch_path, pin=active_pin)
+        verified.append(entry["file"])
+    return verified
 
 
 def import_radiosim(study_dir: Path | None = None) -> Any:
@@ -1991,6 +2159,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=f"Path to rwjblue/891flash at {FLASH_REVISION} (or its patches/ dir) for Recommended Pack tests.",
     )
     cli.add_argument(
+        "--verify-flash-pin",
+        action="store_true",
+        help="Verify every pinned patch in data/891flash.toml against --flash-dir (or FT891_FLASH_DIR) and exit.",
+    )
+    cli.add_argument(
         "--gcc-image",
         default=os.environ.get("FT891_GCC_IMAGE") or None,
         help="Optional local H8 GCC Docker image for .c patch sources.",
@@ -2021,6 +2194,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional patch names or suite filters (e.g., menu-favorites dual-tx-meter).",
     )
     args = cli.parse_args(argv)
+
+    if args.verify_flash_pin:
+        try:
+            flash_patches_dir = discover_flash_patches_dir(args.flash_dir)
+            if flash_patches_dir is None:
+                raise AcceptanceConfigError(
+                    "No 891flash patches directory configured. "
+                    f"Pass --flash-dir /path/to/891flash (at {FLASH_REVISION}) or set FT891_FLASH_DIR."
+                )
+            verified = verify_flash_pin_dir(flash_patches_dir)
+        except (AcceptanceConfigError, FileNotFoundError, ValueError) as exc:
+            print(f"test-acceptance: {exc}", file=sys.stderr)
+            return 2
+        print(
+            f"Verified {len(verified)} pinned upstream patches in {flash_patches_dir} "
+            f"(rwjblue/891flash@{FLASH_PIN['revision'][:12]})"
+        )
+        return 0
 
     zip_path = args.zip or (
         Path(os.environ["FT891_STOCK_ZIP"]).expanduser()

@@ -1,8 +1,49 @@
-# Immutable rwjblue/891flash combined-fixes snapshot, shared with the web catalog.
+# Immutable rwjblue/891flash combined-fixes snapshot for upstream community patches.
+# Single source of truth for upstream patch digests across ft-891-patches (RadioSim
+# acceptance, bench-kit, changelog validation) and ft-891-firmware-study (site/web/catalog.js).
+repo = "rwjblue/891flash"
 revision = "b482677d7adb525e6460cc3ddf7eb3600004e25b"
 
-# Raw files in patches/ used by both RadioSim and Stage 2D, in stack order.
-[recommended_sha256]
-ft891_voltmeter = "a00d6ea01db681387289392b431cc6f679bbafa2241b7311e92fbb76ce388929"
-ft891_bandupdown = "6bb37a85a868e4bf6236e324de492b3e61719b1eb5426984f628e36ba7198aec"
-ft891_quickdial_fine = "e29da754790473c44126552c91286f0bf3e726559fe42365145a6ba690ed565a"
+# Ordered list of upstream patches included in the Stage 2D Recommended Pack (stack order).
+recommended = [
+  "voltmeter",
+  "bandupdown",
+  "quickdial_fine",
+]
+
+# Every community patch in rwjblue/891flash patches/ft891_<id>.patch.json.
+# Keys match catalog IDs in ft-891-firmware-study/site/web/catalog.js (without "ft891_" prefix).
+[patches.voltmeter]
+file = "ft891_voltmeter.patch.json"
+version = "1.0"
+sha256 = "a00d6ea01db681387289392b431cc6f679bbafa2241b7311e92fbb76ce388929"
+
+[patches.bandupdown]
+file = "ft891_bandupdown.patch.json"
+version = "1.1"
+sha256 = "6bb37a85a868e4bf6236e324de492b3e61719b1eb5426984f628e36ba7198aec"
+
+[patches.quickdial_fine]
+file = "ft891_quickdial_fine.patch.json"
+version = "1.4"
+sha256 = "e29da754790473c44126552c91286f0bf3e726559fe42365145a6ba690ed565a"
+
+[patches.waitdefer]
+file = "ft891_waitdefer.patch.json"
+version = "1.3"
+sha256 = "1835c905c03ccffafa8534213609c6b4baba6cf53feeae549c3e2e9adbce0777"
+
+[patches.modekeys]
+file = "ft891_modekeys.patch.json"
+version = "1.1"
+sha256 = "fa23f0e3a45d2681364d66c55d0798fa97335902ee4e25903c06a01f23970cb4"
+
+[patches.ifshift_preserve]
+file = "ft891_ifshift_preserve.patch.json"
+version = "3.1"
+sha256 = "5e6d9d05387e912052522401e7650a08fc1a7ab97d21f1b409bc7a21c2739038"
+
+[patches.scope]
+file = "ft891_scope.patch.json"
+version = "1.1"
+sha256 = "d3cf30e08302a36b897b13a05209b2b19b15077a1ac0302317909ff47fcec816"
