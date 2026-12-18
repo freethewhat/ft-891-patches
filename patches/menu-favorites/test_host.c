@@ -316,19 +316,46 @@ static void test_tool_pwr_bind_and_dynamic_resolution(void) {
     assert(fav_bind_mods(&s, 1, TOOL_PWR_CODE));
     assert(s.fram_write_calls == 1u && s.fram[2] == TOOL_PWR_CODE);
 
-    /* Cold boot preserves 0xa5 and resolves all 6 band/mode buckets */
+    /* Cold boot preserves 0xa5 and resolves all 6 band/mode buckets with AUTO:... + W toast */
+    static const char *const kAutoTitles[6] = {
+        "AUTO:HF SSB   ",
+        "AUTO:HF AM    ",
+        "AUTO:HF OTHER ",
+        "AUTO:50M SSB  ",
+        "AUTO:50M AM   ",
+        "AUTO:50M OTHER",
+    };
+    const uint8_t val50[15] = "50            ";
+    const uint8_t stock_title[15] = "HF SSB PWR    ";
     for (uint8_t band = 0u; band < 6u; ++band) {
         for (uint8_t mode = 0u; mode < 10u; ++mode) {
             uint8_t expected = (band < 4u ? 0x84u : 0x87u) +
                                (mode < 2u ? 0u : (mode == 4u ? 1u : 2u));
             s.fav_ram_magic = 0u;
             s.live_menu = 0u;
+            s.live_is_auto = false;
             s.radio_mode_flags = 0u;
             s.synth_tx_pwr_band_group = band;
             s.synth_tx_mode_id = mode;
             assert(fav_multi_press_step(&s));
             assert(s.live_menu == expected);
+            assert(s.live_is_auto);
+
+            uint8_t toast[28];
+            fav_live_format_toast(&s, toast, val50, stock_title);
+            assert(memcmp(toast, kAutoTitles[expected - 0x84u], 14) == 0);
+            assert(memcmp(toast + 14, "50W           ", 14) == 0);
         }
+    }
+
+    /* Direct 16-01 favorite keeps stock title + W suffix (live_is_auto == false). */
+    s.live_menu = 0x84u;
+    s.live_is_auto = false;
+    {
+        uint8_t toast[28];
+        fav_live_format_toast(&s, toast, val50, stock_title);
+        assert(memcmp(toast, "HF SSB PWR    ", 14) == 0);
+        assert(memcmp(toast + 14, "50W           ", 14) == 0);
     }
 }
 

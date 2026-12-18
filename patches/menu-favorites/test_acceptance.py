@@ -540,8 +540,8 @@ class MenuFavoritesAcceptanceTests(LiveFavorites, RadioTestCase):
         self.chord("F", "A")
         self.assert_ram(0xFF2426, bytes([30]))
         self.assertTrue(self.ram(0xFF2024)[0] & 2)
-        self.assert_toast("SPEED")
-        self.assert_toast("12wpm")
+        self.assert_toast("SPEED", board="panel")
+        self.assert_toast("12wpm", board="panel")
 
         for delta, expected_ks, expected_toast in (
             (1, "KS013;", "13wpm"),
@@ -553,8 +553,8 @@ class MenuFavoritesAcceptanceTests(LiveFavorites, RadioTestCase):
             self.assertEqual(self.cat("KS;"), expected_ks)
             self.assertTrue(self.ram(0xFF2024)[0] & 2)
             self.assert_ram(0xFF2426, bytes([30]))
-            self.assert_toast("SPEED")
-            self.assert_toast(expected_toast)
+            self.assert_toast("SPEED", board="panel")
+            self.assert_toast(expected_toast, board="panel")
             self.assertEqual(self.cat("IS0;"), "IS00+0000;")
 
         # Tapping MULTI dismisses the toast and clears temporary focus cleanly.
@@ -1240,10 +1240,10 @@ class FavoritesCATTests(RadioTestCase):
         self.power_cycle()
         self.assert_cat("FK01R,FAV,B;", "FK01V,FAV,B,TOOL:PWR;")
         for freq, mode, title in (
-            ("FA014200000;", "MD02;", "HF SSB PWR"),
-            ("FA014060000;", "MD03;", "HF PWR"),
-            ("FA050125000;", "MD03;", "50M PWR"),
-            ("FA050400000;", "MD05;", "50M AM PWR"),
+            ("FA014200000;", "MD02;", "AUTO:HF SSB"),
+            ("FA014060000;", "MD03;", "AUTO:HF OTHER"),
+            ("FA050125000;", "MD03;", "AUTO:50M OTHER"),
+            ("FA050400000;", "MD05;", "AUTO:50M AM"),
         ):
             self.cat(freq)
             self.cat(mode)

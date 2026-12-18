@@ -12,11 +12,12 @@
 	.section .bss
 	.align 4
 	.global synth_tx_pwr_band_group, synth_tx_mode_id
-	.global fav_api_marker, menu_selected_index, menu_cursor_row
+	.global fav_auto_marker, fav_api_marker, menu_selected_index, menu_cursor_row
 	.global radio_mode_flags, panel_popup_screen_flags, panel_list_screen_flags
 	.global panel_special_mode_flags, cw_edit_and_list_flags, wait_display_flags
 	.global tx_rx_seq_state, mox_flags, cw_spot_flags, cat_control_flags
 	.global io_phdr, tuner_active_flags, vfo_temp_and_tx_flags
+fav_auto_marker: .space 4
 fav_api_marker: .space 4
 synth_tx_pwr_band_group: .space 1
 synth_tx_mode_id: .space 1
@@ -39,6 +40,8 @@ vfo_temp_and_tx_flags: .space 1
 	.align 4
 cell_buf: .space 8
 aux_close_calls: .space 1
+fdp1_calls: .space 1
+fdp1_last: .space 1
 fpw1_calls: .space 1
 fpw1_last: .space 1
 beep_calls: .space 1
@@ -50,7 +53,7 @@ expected_hf:
 
 	.section .text
 	.align 2
-	.global panel_popup_aux_close, fav_api_recall, beep_long_hold_confirm
+	.global panel_popup_aux_close, fav_auto_recall, fav_api_recall, beep_long_hold_confirm
 panel_popup_aux_close:
 	mov.b @aux_close_calls:24, r0l
 	inc.b r0l
@@ -59,6 +62,14 @@ panel_popup_aux_close:
 	mov.l #0x11112222, er4        ; verify _pwr_tool preserves er4..er6
 	mov.l #0x33334444, er5
 	mov.l #0x55556666, er6
+	rts
+
+fav_auto_recall:
+	mov.b r0l, @fdp1_last:24
+	mov.b @fdp1_calls:24, r0l
+	inc.b r0l
+	mov.b r0l, @fdp1_calls:24
+	mov.l #0xbbbb2222, er1
 	rts
 
 fav_api_recall:
@@ -93,6 +104,8 @@ reset_all:
 	mov.b r0l, @menu_selected_index:24
 	mov.b r0l, @menu_cursor_row:24
 	mov.b r0l, @aux_close_calls:24
+	mov.b r0l, @fdp1_calls:24
+	mov.b r0l, @fdp1_last:24
 	mov.b r0l, @fpw1_calls:24
 	mov.b r0l, @fpw1_last:24
 	mov.b r0l, @beep_calls:24
@@ -138,8 +151,10 @@ _main:
 	cmp.w #0x5258, r0
 	bne .Lfail_2:16
 
-	; === Test 3: Exhaustive 6x10 band/mode resolution via FPW1 ===
-	mov.l #0x46505731, er0        ; FPW1 installed
+	; === Test 3: Exhaustive 6x10 band/mode resolution via FDP1 (primary) ===
+	mov.l #0x46445031, er0        ; FDP1 installed (Menu Favorites 1.11+)
+	mov.l er0, @fav_auto_marker:24
+	mov.l #0x46505731, er0        ; FPW1 also present; FDP1 wins
 	mov.l er0, @fav_api_marker:24
 	sub.b r4l, r4l                ; band_group 0..5
 .Lband_loop:
@@ -166,8 +181,10 @@ _main:
 	bne .Lfail_3:16
 	mov.b @panel_popup_screen_flags:24, r0l
 	bne .Lfail_3:16
-	mov.b @fpw1_calls:24, r0l
+	mov.b @fdp1_calls:24, r0l
 	cmp.b #1, r0l
+	bne .Lfail_3:16
+	mov.b @fpw1_calls:24, r0l
 	bne .Lfail_3:16
 	mov.b @beep_calls:24, r0l
 	cmp.b #1, r0l
@@ -181,7 +198,7 @@ _main:
 	blo .Lchk_idx
 	add.b #3, r0l
 .Lchk_idx:
-	mov.b @fpw1_last:24, r1l
+	mov.b @fdp1_last:24, r1l
 	cmp.b r0l, r1l
 	bne .Lfail_3:16
 	inc.b r4h
@@ -191,9 +208,31 @@ _main:
 	cmp.b #6, r4l
 	blo .Lband_loop:16
 
-	; === Test 4: Fallback to stock Menu browse when FPW1 absent ===
+	; === Test 3b: Legacy FPW1 fallback when FDP1 absent ===
 	jsr @reset_all
 	mov.l #0xffffffff, er0
+	mov.l er0, @fav_auto_marker:24
+	mov.l #0x46505731, er0
+	mov.l er0, @fav_api_marker:24
+	mov.b #4, r0l                 ; 50 MHz CW -> 16-06 (0x89)
+	mov.b r0l, @synth_tx_pwr_band_group:24
+	mov.b #2, r0l
+	mov.b r0l, @synth_tx_mode_id:24
+	mov.b #7, r0l
+	jsr @_pwr_tool
+	mov.b @fdp1_calls:24, r0l
+	bne .Lfail_3:16
+	mov.b @fpw1_calls:24, r0l
+	cmp.b #1, r0l
+	bne .Lfail_3:16
+	mov.b @fpw1_last:24, r0l
+	cmp.b #0x89, r0l
+	bne .Lfail_3:16
+
+	; === Test 4: Fallback to stock Menu browse when FDP1 and FPW1 absent ===
+	jsr @reset_all
+	mov.l #0xffffffff, er0
+	mov.l er0, @fav_auto_marker:24
 	mov.l er0, @fav_api_marker:24
 	mov.b #5, r0l                 ; 50 MHz
 	mov.b r0l, @synth_tx_pwr_band_group:24

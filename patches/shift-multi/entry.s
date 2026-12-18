@@ -2,6 +2,7 @@
 ; Ordinary MULTI button events stay on the stock path. On rotation, clear
 ; our own temporary display focus before handing an unshifted turn back.
 	.h8300sx
+	.include "include/dynamic_power.inc"
 	.section .text
 	.align 2
 
@@ -95,22 +96,7 @@ entry_is_valid:
 ;   Output: r0l = resolved Menu index (0x84..0x89) for the active TX VFO.
 ;   Preserves er1..er6; clobbers r0l, r0h.
 ; ---------------------------------------------------------------------------
-resolve_tx_pwr:
-	mov.b	#0x84, r0l		; HF base (16-01)
-	mov.b	@synth_tx_pwr_band_group:24, r0h
-	cmp.b	#4, r0h
-	blo	.Lrtp_mode:8
-	add.b	#3, r0l			; 50 MHz base (16-04)
-.Lrtp_mode:
-	mov.b	@synth_tx_mode_id:24, r0h
-	cmp.b	#2, r0h			; 0/1 (LSB/USB) -> +0
-	blo	.Lrtp_done:8
-	inc.b	r0l			; +1 = AM
-	cmp.b	#4, r0h			; 4 (AM) -> +1
-	beq	.Lrtp_done:8
-	inc.b	r0l			; +2 = CW/FM/RTTY/DATA
-.Lrtp_done:
-	rts
+	DP_DEFINE_RESOLVE_TX_PWR resolve_tx_pwr
 
 ; ---------------------------------------------------------------------------
 ; Internal helper: ensure_loaded
@@ -404,8 +390,10 @@ dispatch_binding:
 	cmp.b	#0xa5, r1h		; TOOL:PWR -> resolve active TX VFO bucket
 	bne	.Ldb_kind:8
 	bsr	resolve_tx_pwr:16
-	mov.b	r0l, r1h
-	bra	.Ldb_menu:16
+	mov.b	r0l, r1h		; menu index 0x84..0x89
+	mov.b	r0l, r0h
+	add.b	#0x2c, r0h		; auto toast tag 0xb0..0xb5 (0x84 + 0x2c)
+	bra	.Ldb_menu_tagged:16
 .Ldb_kind:
 	cmp.b	#0xc0, r1h
 	blo	.Ldb_menu:16
@@ -445,10 +433,13 @@ dispatch_binding:
 	rts
 
 .Ldb_menu:
-	; Keep the requested index in r1h and the saved cursor in r1l.
+	mov.b	r1h, r0h		; direct menu toast entry (0x00..0x9a)
+.Ldb_menu_tagged:
+	; Keep the toast tag in r1h and the saved Menu cursor in r1l.
 	mov.b	@menu_selected_index:24, r1l
-	mov.w	r1, @-er7
 	mov.b	r1h, @menu_selected_index:24
+	mov.b	r0h, r1h
+	mov.w	r1, @-er7
 	bclr	#1, @radio_mode_flags:24
 	jsr	@menu_edit_step:24
 	jsr	@menu_save_if_dirty:24
@@ -622,7 +613,11 @@ _sm_toast_overlay:
 
 	mov.b	@sm_ram_toast_entry:24, r0l
 	cmp.b	#0x9a, r0l
-	bls	.Lto_menu:16
+	bls	.Lto_menu_direct:16
+	cmp.b	#0xb0, r0l
+	blo	.Lto_stock:16
+	cmp.b	#0xb5, r0l
+	bls	.Lto_menu_auto:16
 	cmp.b	#0xc0, r0l
 	blo	.Lto_stock:16
 	add.b	#0x40, r0l		; func_id = entry - 0xc0
@@ -638,40 +633,17 @@ _sm_toast_overlay:
 	mov.b	r0l, @softkey_temp_func_id:24
 	bra	.Lto_done:16
 
-.Lto_menu:
-	; Stock formats a 15-byte value. Stage it at the start of the 28-byte
-	; slot, not at +14 where it could overrun into the next overlay.
-	mov.b	#14, r1l
-	mov.b	#0x20, r0h
-.Lto_fill:
-	mov.b	r0h, @er3+
-	dec.b	r1l
-	bne	.Lto_fill:16
-	mov.l	@er7, er3
-	stm.l	er4-er6, @-er7
-	mov.b	@sm_ram_toast_entry:24, r0l
-	jsr	@menu_item_format_value:24
-	ldm.l	@er7+, er4-er6
+.Lto_menu_direct:
+	sub.b	r0h, r0h		; direct Menu title (stock menu_labels)
+	bra	.Lto_menu:8
 
-	; Copy the visible value to line 2 before replacing each byte on
-	; line 1 with the title (35-byte label record, title starts at +15).
-	mov.b	@sm_ram_toast_entry:24, r0l
-	mov.b	#35, r0h
-	mulxu.b	r0h, r0
-	extu.l	er0
-	add.l	#menu_labels+15, er0
-	mov.l	@er7, er2
-	mov.l	er2, er3
-	add.l	#14, er3
-	mov.b	#14, r1l
-.Lto_copy:
-	mov.b	@er2, r1h
-	mov.b	r1h, @er3+
-	mov.b	@er0+, r1h
-	mov.b	r1h, @er2+
-	dec.b	r1l
-	bne	.Lto_copy:8
-	bset	#0, @status_overlay_flags:24	; enable the center box on PANEL
+.Lto_menu_auto:
+	add.b	#0xd4, r0l		; 0xb0..0xb5 -> 0x84..0x89 (-0x2c mod 256)
+	mov.b	#1, r0h			; AUTO:... title
+
+.Lto_menu:
+	mov.l	@er7, er3		; 28-byte toast buffer
+	jsr	@sm_format_menu_toast:24
 
 .Lto_done:
 	mov.l	@er7+, er3

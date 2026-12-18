@@ -221,7 +221,15 @@ def run_patch_sim(patch_dir, bindir, sim, gcc_image=None):
                         )
                     else:
                         subprocess.run(
-                            [as_bin, "-mach=h8300sx", "-o", obj, spec.root / src],
+                            [
+                                as_bin,
+                                "-mach=h8300sx",
+                                "-I",
+                                ROOT,
+                                "-o",
+                                obj,
+                                spec.root / src,
+                            ],
                             check=True,
                         )
                     objs.append(obj)

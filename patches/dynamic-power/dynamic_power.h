@@ -10,7 +10,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define DP_ACTION_CODE 0xa5u
+#include "include/dynamic_power.h"
+
+#define DP_ACTION_CODE DP_SHARED_ACTION_CODE
 #define DP_CLOSE_RET 0x5258u /* "RX": close MODS grid and invoke RUN_RX */
 
 #define DP_OP_DRAW 0u
@@ -18,12 +20,12 @@
 #define DP_OP_RUN_RX 7u
 #define DP_OP_SHORTCUT 8u
 
-#define DP_MENU_HF_SSB 0x84u /* 16-01 HF SSB PWR */
-#define DP_MENU_HF_AM 0x85u  /* 16-02 HF AM PWR */
-#define DP_MENU_HF_PWR 0x86u /* 16-03 HF PWR (CW/FM/RTTY/DATA) */
-#define DP_MENU_6M_SSB 0x87u /* 16-04 50M SSB PWR */
-#define DP_MENU_6M_AM 0x88u  /* 16-05 50M AM PWR */
-#define DP_MENU_6M_PWR 0x89u /* 16-06 50M PWR (CW/FM/RTTY/DATA) */
+#define DP_MENU_HF_SSB DP_SHARED_MENU_HF_SSB /* 16-01 HF SSB PWR */
+#define DP_MENU_HF_AM DP_SHARED_MENU_HF_AM   /* 16-02 HF AM PWR */
+#define DP_MENU_HF_PWR DP_SHARED_MENU_HF_PWR /* 16-03 HF PWR (CW/FM/RTTY/DATA) */
+#define DP_MENU_6M_SSB DP_SHARED_MENU_6M_SSB /* 16-04 50M SSB PWR */
+#define DP_MENU_6M_AM DP_SHARED_MENU_6M_AM   /* 16-05 50M AM PWR */
+#define DP_MENU_6M_PWR DP_SHARED_MENU_6M_PWR /* 16-06 50M PWR (CW/FM/RTTY/DATA) */
 
 typedef struct {
     uint8_t synth_tx_pwr_band_group; /* 0xff23af: 0..3 HF, 4..5 50 MHz */
@@ -46,10 +48,13 @@ typedef struct {
     uint8_t menu_selected_index;
     uint8_t menu_cursor_row;
 
+    bool has_fdp1;
     bool has_fpw1;
 
     /* Observability */
     unsigned int aux_close_calls;
+    unsigned int fdp1_recall_calls;
+    uint8_t last_fdp1_menu;
     unsigned int fpw1_recall_calls;
     uint8_t last_fpw1_menu;
     unsigned int beep_confirm_calls;
@@ -57,17 +62,10 @@ typedef struct {
 
 /*
  * Resolve the active TX VFO's stock power menu index (0x84..0x89).
- * Bit-identical to power_slot_for_mode in ft-891-firmware-study/c/menu_items.c.
+ * Shared with menu-favorites and shift-multi via include/dynamic_power.h.
  */
 static inline uint8_t dp_resolve_tx_pwr(uint8_t band_group, uint8_t tx_mode) {
-    uint8_t idx = (band_group < 4u) ? DP_MENU_HF_SSB : DP_MENU_6M_SSB;
-    if (tx_mode < 2u) {
-        return idx; /* LSB / USB */
-    }
-    if (tx_mode == 4u) {
-        return (uint8_t)(idx + 1u); /* AM */
-    }
-    return (uint8_t)(idx + 2u); /* CW / FM / RTTY / DATA */
+    return dp_shared_resolve_tx_pwr(band_group, tx_mode);
 }
 
 static inline bool dp_rx_ok(const DynamicPowerState *s) {
@@ -114,7 +112,10 @@ static inline uint16_t dp_tool_call(DynamicPowerState *s, uint8_t op, uint8_t ce
     s->panel_popup_screen_flags &= (uint8_t)~0x08u;
 
     uint8_t idx = dp_resolve_tx_pwr(s->synth_tx_pwr_band_group, s->synth_tx_mode_id);
-    if (s->has_fpw1) {
+    if (s->has_fdp1) {
+        s->fdp1_recall_calls++;
+        s->last_fdp1_menu = idx;
+    } else if (s->has_fpw1) {
         s->fpw1_recall_calls++;
         s->last_fpw1_menu = idx;
     } else {

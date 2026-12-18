@@ -48,11 +48,13 @@ static void test_draw_select_and_ignored_opcodes(void) {
     assert(!s.aux_close_calls && !s.fpw1_recall_calls && !s.beep_confirm_calls);
 }
 
-static void test_run_rx_and_shortcut_with_fpw1_and_fallback(void) {
+static void test_run_rx_and_shortcut_with_fdp1_fpw1_and_fallback(void) {
     for (int i = 0; i < 2; ++i) {
         uint8_t op = (i == 0) ? DP_OP_RUN_RX : DP_OP_SHORTCUT;
         DynamicPowerState s;
+        /* With FDP1 (Menu Favorites 1.11+): preferred auto-power live recall. */
         memset(&s, 0, sizeof(s));
+        s.has_fdp1 = true;
         s.has_fpw1 = true;
         s.synth_tx_pwr_band_group = 4u; /* 50 MHz */
         s.synth_tx_mode_id = 2u;        /* CW-U -> 16-06 (0x89) */
@@ -61,14 +63,26 @@ static void test_run_rx_and_shortcut_with_fpw1_and_fallback(void) {
         assert(dp_tool_call(&s, op, 0) == 0u);
         assert(s.aux_close_calls == 1u);
         assert((s.panel_popup_screen_flags & 0x08u) == 0u);
-        assert(s.fpw1_recall_calls == 1u);
-        assert(s.last_fpw1_menu == DP_MENU_6M_PWR);
+        assert(s.fdp1_recall_calls == 1u);
+        assert(s.last_fdp1_menu == DP_MENU_6M_PWR);
+        assert(s.fpw1_recall_calls == 0u);
         assert(s.beep_confirm_calls == 1u);
         assert((s.radio_mode_flags & 0x08u) == 0u);
 
-        /* Without FPW1: graceful fallback to stock Menu browse on resolved row. */
+        /* With legacy FPW1 only (older Menu Favorites): falls back to FPW1. */
         memset(&s, 0, sizeof(s));
-        s.has_fpw1 = false;
+        s.has_fpw1 = true;
+        s.synth_tx_pwr_band_group = 4u;
+        s.synth_tx_mode_id = 2u;
+
+        assert(dp_tool_call(&s, op, 0) == 0u);
+        assert(s.fdp1_recall_calls == 0u);
+        assert(s.fpw1_recall_calls == 1u);
+        assert(s.last_fpw1_menu == DP_MENU_6M_PWR);
+        assert(s.beep_confirm_calls == 1u);
+
+        /* Without FDP1 or FPW1: graceful fallback to stock Menu browse on resolved row. */
+        memset(&s, 0, sizeof(s));
         s.synth_tx_pwr_band_group = 1u; /* HF */
         s.synth_tx_mode_id = 4u;        /* AM -> 16-02 (0x85) */
         s.menu_cursor_row = 3u;
@@ -76,6 +90,7 @@ static void test_run_rx_and_shortcut_with_fpw1_and_fallback(void) {
 
         assert(dp_tool_call(&s, op, 0) == 0u);
         assert(s.aux_close_calls == 1u);
+        assert(s.fdp1_recall_calls == 0u);
         assert(s.fpw1_recall_calls == 0u);
         assert(s.menu_selected_index == DP_MENU_HF_AM);
         assert(s.menu_cursor_row == 0u);
@@ -118,7 +133,7 @@ static void test_rx_guards_fail_closed(void) {
 int main(void) {
     test_resolution_matrix_matches_stock_power_slot_for_mode();
     test_draw_select_and_ignored_opcodes();
-    test_run_rx_and_shortcut_with_fpw1_and_fallback();
+    test_run_rx_and_shortcut_with_fdp1_fpw1_and_fallback();
     test_rx_guards_fail_closed();
     puts("dynamic-power host C tests: 4/4 passed");
     return 0;

@@ -6,7 +6,7 @@ for CW speed. Release F and the next plain turn goes back to the radio.
 There is no need to deselect DNR. Plain turns, pushes and long holds don't
 assign or invoke this shortcut.
 
-**0.5.1 · Simulator tested.** MAIN 01-10, requires [Key Bus](../key-bus/README.md).
+**0.6.0 · Simulator tested.** MAIN 01-10, requires [Key Bus](../key-bus/README.md).
 The earlier on-radio SPEED check in [#70](https://github.com/rwjblue/ft-891-patches/issues/70)
 doesn't qualify this version. See the [bench card](bench-card.md).
 
@@ -17,8 +17,11 @@ doesn't qualify this version. See the [bench card](bench-card.md).
   `MLT:`. The first turn replaces the preview with the adjustment. Turning
   earlier can already change the value. The default is **dynamic TX power (`TOOL:PWR`)**,
   which resolves the active TX VFO's stock power register (`16-01` through `16-06`)
-  at runtime and shows the resolved bucket (`MLT:HF SSB PWR`, `MLT:HF PWR`,
-  `MLT:50M PWR`, etc.). It changes the saved power setting, not a measurement.
+  at runtime, shows the resolved bucket on `[F]` hold (`MLT:HF SSB PWR`, `MLT:HF PWR`,
+  `MLT:50M PWR`, etc.), and renders `AUTO:HF SSB` / `AUTO:HF AM` / `AUTO:HF OTHER` /
+  `AUTO:50M SSB` / `AUTO:50M AM` / `AUTO:50M OTHER` with a `W` suffix (e.g. `50W`)
+  on the live turn toast. Explicitly bound `16-01`–`16-06` rows keep their stock
+  Menu title and also display the `W` suffix. It changes the saved power setting, not a measurement.
   Check it before TX.
 - **MODS (`TOOL:PWR`):** With [Function Pages 0.7+](../function-pages/README.md)
   and [Dynamic TX Power](../dynamic-power/README.md), highlight **PWR** in

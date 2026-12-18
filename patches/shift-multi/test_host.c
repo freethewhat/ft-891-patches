@@ -214,7 +214,17 @@ static void test_migration_and_dynamic_power_buckets(void) {
     assert(s.fram_write_calls == 0u);
     assert(s.ram_buf[0] == SM_FRAM_MAGIC && s.ram_buf[2] == 0x84u);
 
-    /* Exhaustive 6x10 resolution matrix */
+    /* Exhaustive 6x10 resolution matrix + shared AUTO:... + W toast */
+    static const char *const kAutoTitles[6] = {
+        "AUTO:HF SSB   ",
+        "AUTO:HF AM    ",
+        "AUTO:HF OTHER ",
+        "AUTO:50M SSB  ",
+        "AUTO:50M AM   ",
+        "AUTO:50M OTHER",
+    };
+    const uint8_t val50[15] = "50            ";
+    const uint8_t stock_title[15] = "HF SSB PWR    ";
     s = make_base_state();
     for (uint8_t band = 0u; band < 6u; ++band) {
         for (uint8_t mode = 0u; mode < 10u; ++mode) {
@@ -227,10 +237,29 @@ static void test_migration_and_dynamic_power_buckets(void) {
             s.key_event_flags = 0u;
             sm_multi_knob_turn(&s);
             assert(s.last_menu_edit_idx == expected);
-            assert(s.toast_entry == expected);
+            assert(s.toast_entry == (uint8_t)(SM_AUTO_TOAST_BASE + (expected - 0x84u)));
+            assert(sm_toast_overlay_with_labels(&s, val50, stock_title));
+            assert(s.last_menu_format_idx == expected);
+            assert(memcmp(s.toast_buf, kAutoTitles[expected - 0x84u], 14) == 0);
+            assert(memcmp(s.toast_buf + 14, "50W           ", 14) == 0);
         }
     }
     assert(s.fram_write_calls == 0u);
+
+    /* Direct 16-01 binding uses stock title + W; non-power menu (0x8a) omits W. */
+    s.toast_entry = 0x84u;
+    assert(sm_toast_overlay_with_labels(&s, val50, stock_title));
+    assert(memcmp(s.toast_buf, "HF SSB PWR    ", 14) == 0);
+    assert(memcmp(s.toast_buf + 14, "50W           ", 14) == 0);
+
+    {
+        const uint8_t val_nonpwr[15] = "12            ";
+        const uint8_t title_nonpwr[15] = "TX DELAY      ";
+        s.toast_entry = 0x8au;
+        assert(sm_toast_overlay_with_labels(&s, val_nonpwr, title_nonpwr));
+        assert(memcmp(s.toast_buf, "TX DELAY      ", 14) == 0);
+        assert(memcmp(s.toast_buf + 14, "12            ", 14) == 0);
+    }
 }
 
 static void test_inactive_adjuster_and_tx_passthrough(void) {

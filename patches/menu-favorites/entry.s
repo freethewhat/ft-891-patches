@@ -15,6 +15,7 @@
 ;   Return: r0l = 1 if handled, r0l = 0 to fall through to stock.
 
 	.h8300sx
+	.include "include/dynamic_power.inc"
 	.section .text
 	.align 2
 
@@ -308,6 +309,8 @@ fav_chord_body:
 	cmp.b	#0xa5, r0l
 	bne	.Lfc_recall_menu:8
 	jsr	@_fav_resolve_tx_pwr:24
+	jsr	@_fav_recall_auto_pwr:24
+	bra	.Llh_finish:16		; share release suppression and confirmation
 .Lfc_recall_menu:
 	jsr	@_fav_recall_menu:24
 	bra	.Llh_finish:16		; share release suppression and confirmation
@@ -504,19 +507,4 @@ _fav_f_preview:
 
 ; Resolve active TX VFO's stock power menu index (0x84..0x89) from MAIN's
 ; cached TX synthesizer bytes (0xff23af + 0xff23ab). Preserves er1..er6.
-_fav_resolve_tx_pwr:
-	mov.b	#0x84, r0l		; HF base (16-01)
-	mov.b	@synth_tx_pwr_band_group:24, r0h
-	cmp.b	#4, r0h
-	blo	.Lrtp_mode:8
-	add.b	#3, r0l			; 50 MHz base (16-04)
-.Lrtp_mode:
-	mov.b	@synth_tx_mode_id:24, r0h
-	cmp.b	#2, r0h			; 0/1 (LSB/USB) -> +0
-	blo	.Lrtp_done:8
-	inc.b	r0l			; +1 = AM
-	cmp.b	#4, r0h			; 4 (AM) -> +1
-	beq	.Lrtp_done:8
-	inc.b	r0l			; +2 = CW/FM/RTTY/DATA
-.Lrtp_done:
-	rts
+	DP_DEFINE_RESOLVE_TX_PWR _fav_resolve_tx_pwr

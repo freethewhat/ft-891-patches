@@ -2,13 +2,15 @@
 ;
 ; Resolves the active TX VFO's stock power register (16-01..16-06, indices
 ; 0x84..0x89) from MAIN's cached TX synthesizer bytes (0xff23af + 0xff23ab)
-; and opens live RX editing via Menu Favorites (FPW1) when installed, or
-; gracefully falls back to stock Menu browse on the resolved row.
+; and opens live RX editing via Menu Favorites (FDP1 auto toast, or FPW1
+; fallback on older Menu Favorites) when installed, or gracefully falls back
+; to stock Menu browse on the resolved row.
 ;
 ; Function Pages callback ABI:
 ;   Input:  r0l = opcode (0 DRAW, 1 SELECT, 7 RUN_RX, 8 SHORTCUT); er1 = cell on DRAW.
 ;   Preserves er4..er6 and sp; clobbers only er0..er3.
 	.h8300sx
+	.include "include/dynamic_power.inc"
 	.text
 	.align 2
 	.global _pwr_tool
@@ -47,8 +49,14 @@ _pwr_tool:
 	stm.l	er4-er6, @-er7
 	jsr	@panel_popup_aux_close:24
 	bsr	resolve_tx_pwr:8
+	mov.l	@fav_auto_marker:24, er1
+	cmp.l	#0x46445031, er1	; FDP1 (Menu Favorites 1.11+ auto power)
+	bne	.Ltry_fpw1:8
+	jsr	@fav_auto_recall:24
+	bra	.Lconfirm:8
+.Ltry_fpw1:
 	mov.l	@fav_api_marker:24, er1
-	cmp.l	#0x46505731, er1	; FPW1
+	cmp.l	#0x46505731, er1	; FPW1 (older Menu Favorites fallback)
 	bne	.Lfallback:8
 	jsr	@fav_api_recall:24
 	bra	.Lconfirm:8
@@ -85,22 +93,7 @@ rx_ok:
 	rts
 
 ; Output: r0l = resolved Menu index (0x84..0x89) for the active TX VFO.
-resolve_tx_pwr:
-	mov.b	#0x84, r0l		; HF base (16-01)
-	mov.b	@synth_tx_pwr_band_group:24, r0h
-	cmp.b	#4, r0h
-	blo	.Lrtp_mode:8
-	add.b	#3, r0l			; 50 MHz base (16-04)
-.Lrtp_mode:
-	mov.b	@synth_tx_mode_id:24, r0h
-	cmp.b	#2, r0h			; 0/1 (LSB/USB) -> +0
-	blo	.Lrtp_done:8
-	inc.b	r0l			; +1 = AM
-	cmp.b	#4, r0h			; 4 (AM) -> +1
-	beq	.Lrtp_done:8
-	inc.b	r0l			; +2 = CW/FM/RTTY/DATA
-.Lrtp_done:
-	rts
+	DP_DEFINE_RESOLVE_TX_PWR resolve_tx_pwr
 
 	.section .rodata
 	.align 2
