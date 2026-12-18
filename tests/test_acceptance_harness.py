@@ -39,6 +39,7 @@ from tools.acceptance import (
     _apply_region_checked,
     _build_work_items,
     _order_modules_for_parallel,
+    _precompile_local_patches,
     _run_module_worker,
     _run_work_item_worker,
     _select_shard,
@@ -787,17 +788,134 @@ class AcceptanceHarnessOfflineTests(unittest.TestCase):
         for item in items:
             self.assertLessEqual(len(item.method_names), 4)
 
-        shard1 = _select_shard(items, 1, 2)
-        shard2 = _select_shard(items, 2, 2)
-        self.assertTrue(shard1)
-        self.assertTrue(shard2)
-        labels1 = {item.label for item in shard1}
-        labels2 = {item.label for item in shard2}
-        self.assertEqual(labels1 & labels2, set())
-        self.assertEqual(labels1 | labels2, {item.label for item in items})
-        load1 = sum(item.weight for item in shard1)
-        load2 = sum(item.weight for item in shard2)
-        self.assertLessEqual(abs(load1 - load2), max(item.weight for item in items))
+        for shard_total in (2, 4):
+            shards = [
+                _select_shard(items, idx, shard_total)
+                for idx in range(1, shard_total + 1)
+            ]
+            for shard in shards:
+                self.assertTrue(shard)
+            label_sets = [{item.label for item in shard} for shard in shards]
+            union: set[str] = set()
+            for s in label_sets:
+                self.assertEqual(union & s, set())
+                union |= s
+            self.assertEqual(union, {item.label for item in items})
+            loads = [sum(item.weight for item in shard) for shard in shards]
+            self.assertLessEqual(
+                max(loads) - min(loads), max(item.weight for item in items)
+            )
+
+        # Heavy suites use tighter chunk limits and bench kit fans out per main stage.
+        cat_atas_items = [
+            i for i in items if i.rel == "patches/cat-atas-tune/test_acceptance.py"
+        ]
+        self.assertTrue(cat_atas_items)
+        self.assertTrue(all(len(i.method_names) == 1 for i in cat_atas_items))
+        bench_items = [
+            i for i in items if i.rel == "tests/acceptance/test_bench_kit.py"
+        ]
+        self.assertGreaterEqual(len(bench_items), 4)
+
+    def test_snapshot_cache_reuses_boots_across_sessions_and_isolates_fram_tags(
+        self,
+    ) -> None:
+        boots: list[tuple[bytes, bytes]] = []
+
+        class _CountingSim(_FakeRadioSim):
+            def __init__(self, main_img: bytes = b"", panel_img: bytes = b"") -> None:
+                super().__init__(main_img, panel_img)
+                if main_img or panel_img:
+                    boots.append((main_img, panel_img))
+
+            def load_fram(self, data: bytes) -> None:
+                self.fram[:] = data
+
+            def power_cycle(self) -> None:
+                self.sim_ms = 0
+
+            def snapshot(self) -> bytes:
+                return super().snapshot() + bytes(self.fram)
+
+            def restore(self, state: bytes) -> None:
+                super().restore(state)
+                n = 2 * 0xC000 + LCD_FB_SIZE
+                self.fram[:] = state[n : n + 0x8000]
+
+        class _CountingMod:
+            RadioSim = _CountingSim
+
+        with tempfile.TemporaryDirectory(prefix="ft891-snap-cache-") as tmp:
+            cache_dir = Path(tmp)
+            s1 = AcceptanceSession(
+                stock_main=b"\xaa" * 64,
+                stock_panel=b"\xbb" * 64,
+                radiosim_mod=_CountingMod,
+                boot_settle_ms=600,
+                snapshot_cache_dir=cache_dir,
+            )
+            s2 = AcceptanceSession(
+                stock_main=b"\xaa" * 64,
+                stock_panel=b"\xbb" * 64,
+                radiosim_mod=_CountingMod,
+                boot_settle_ms=600,
+                snapshot_cache_dir=cache_dir,
+            )
+            snap1, lcd1 = s1.snapshot_images(b"\xaa" * 64, b"\xbb" * 64)
+            snap2, lcd2 = s2.snapshot_images(b"\xaa" * 64, b"\xbb" * 64)
+            self.assertEqual((snap1, lcd1), (snap2, lcd2))
+            self.assertEqual(len(boots), 1)
+
+            def _seed(fram: bytearray) -> None:
+                fram[0xE3] = 0x80
+
+            seeded1, _ = s1.snapshot_images(
+                b"\xaa" * 64,
+                b"\xbb" * 64,
+                fram_transform=_seed,
+                cache_tag="scale-128",
+            )
+            seeded2, _ = s2.snapshot_images(
+                b"\xaa" * 64,
+                b"\xbb" * 64,
+                fram_transform=_seed,
+                cache_tag="scale-128",
+            )
+            self.assertEqual(seeded1, seeded2)
+            self.assertNotEqual(seeded1, snap1)
+            self.assertEqual(len(boots), 1)
+
+            calls = 0
+
+            def _produce() -> bytes:
+                nonlocal calls
+                calls += 1
+                return b"derived-state"
+
+            self.assertEqual(s1.cached_snapshot("prep-v1", _produce), b"derived-state")
+            self.assertEqual(s2.cached_snapshot("prep-v1", _produce), b"derived-state")
+            self.assertEqual(calls, 1)
+
+    def test_precompile_local_patches_uses_creatable_work_dirs_and_checks_c_sources(
+        self,
+    ) -> None:
+        linked_dirs: list[Path] = []
+
+        def _fake_link(target, _root, _bindir, _gcc_image, work: Path):
+            if target.places or target.hooks or target.ptrs:
+                # Match tools.patchbuild.link_target: mkdir() without parents=True.
+                work.mkdir()
+                linked_dirs.append(work)
+            return []
+
+        with (
+            patch("tools.acceptance.binutils_dir", return_value=Path("/fake/bin")),
+            patch("tools.acceptance.link_target", side_effect=_fake_link),
+        ):
+            compiled = _precompile_local_patches(None)
+
+        self.assertIn("menu-favorites", compiled)
+        self.assertTrue(linked_dirs)
 
     def test_work_item_worker_runs_only_selected_methods_and_preserves_skips(
         self,

@@ -1,0 +1,4 @@
+audience = "developer"
+section = "Changed"
+summary = "Speed up Dual-MCU acceptance CI by sharding across four runners with recalibrated chunk limits and weights, sharing booted snapshots and precompiled local patches across sibling workers, caching panel-relay's compiled wire driver, moving constant FRAM setup power cycles into cached snapshots, and splitting test_bench_kit.py into per-stage test methods."
+links = ["https://github.com/rwjblue/ft-891-patches/pull/195"]

@@ -20,18 +20,25 @@ class PlotStack(RadioTestCase):
     patches = BASE
 
     def prepare(self):
-        # Synthetic group 1..3 calibration, not a suggested radio setting.
-        fram = bytearray(self.sim.fram_bytes())
-        fram[0xE3] = 128
-        self.sim.load_fram(bytes(fram))
-        self.power_cycle()
-        self.assert_ram(0xFF8C7B, b"\x80")
-        self.cat("FA014200000;MD02;")
-        self.open_plot()
-        self.assert_ram(DATA + 44, (14100).to_bytes(2))
-        self.assert_ram(DATA, bytes(41))
-        self.tap("MULTI")
-        self.assert_on_operating_screen()
+        def _build_prepared() -> bytes:
+            # Synthetic group 1..3 calibration, not a suggested radio setting.
+            fram = bytearray(self.sim.fram_bytes())
+            fram[0xE3] = 128
+            self.sim.load_fram(bytes(fram))
+            self.power_cycle()
+            self.assert_ram(0xFF8C7B, b"\x80")
+            self.cat("FA014200000;MD02;")
+            self.open_plot()
+            self.assert_ram(DATA + 44, (14100).to_bytes(2))
+            self.assert_ram(DATA, bytes(41))
+            self.tap("MULTI")
+            self.assert_on_operating_screen()
+            return self.sim.snapshot()
+
+        tag = f"swr-plot-prepared:{self.patches}:{self.upstream_patches}"
+        snap = self._session.cached_snapshot(tag, _build_prepared)
+        self.sim.restore(snap)
+        self._session._arm_wdt(self.sim)
 
     def open_plot(self):
         self.highlight_mod(b"PLOT ")

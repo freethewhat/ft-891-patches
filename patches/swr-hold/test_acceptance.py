@@ -10,15 +10,22 @@ class Hold(RadioTestCase):
     patches = BASE
 
     def prepare(self):
-        # Set only the simulator's group 1..3 reverse scale to unity.
-        fram = bytearray(self.sim.fram_bytes())
-        fram[0xE3] = 128
-        self.sim.load_fram(bytes(fram))
-        self.power_cycle()
-        self.advance(350)
-        self.assert_ram(0xFF8C7B, b"\x80")
-        self.cat("FA014200000;MD02;", wait_ms=400)
-        self.assertEqual(self.cat("FA;MD0;"), "FA014200000;MD02;")
+        def _build_prepared() -> bytes:
+            # Set only the simulator's group 1..3 reverse scale to unity.
+            fram = bytearray(self.sim.fram_bytes())
+            fram[0xE3] = 128
+            self.sim.load_fram(bytes(fram))
+            self.power_cycle()
+            self.advance(350)
+            self.assert_ram(0xFF8C7B, b"\x80")
+            self.cat("FA014200000;MD02;", wait_ms=400)
+            self.assertEqual(self.cat("FA;MD0;"), "FA014200000;MD02;")
+            return self.sim.snapshot()
+
+        tag = f"swr-hold-prepared:{self.patches}:{self.upstream_patches}"
+        snap = self._session.cached_snapshot(tag, _build_prepared)
+        self.sim.restore(snap)
+        self._session._arm_wdt(self.sim)
 
     def badges(self):
         return self.operating_payload(board="panel")[56:100]
