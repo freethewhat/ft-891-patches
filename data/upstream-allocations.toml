@@ -195,7 +195,7 @@ patch = "FT-891 DSP-FFT Scope (ZS CAT)"
 
 [[main_cave]]
 start = 0x2FE00
-end = 0x300D6
+end = 0x301A0
 patch = "FT-891 DSP-FFT Scope (ZS CAT)"
 
 [[panel_cave]]
