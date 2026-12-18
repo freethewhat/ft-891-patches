@@ -2,6 +2,16 @@
 
 Generated from [dated notes](changelog/). [How to contribute](CONTRIBUTING.md#changelog).
 
+## 2026-12-17
+
+### Added
+
+- CAT ATAS Tune: with Menu 16-15 set to ATAS, start an ATAS-120A tune over stock FT-891 CAT AC like the TNR key. Use the Tune button in Hamlib or flrig (which send AC002; or AC012;); AC000; stops the tune and AC; reports AC002; while tuning or AC000; when idle. A CAT start transmits. Other tuner selections keep stock AC. Simulator only. [Hamlib#2079](https://github.com/Hamlib/Hamlib/issues/2079)
+
+### Fixed
+
+- With Menu 16-15 set to ATAS, CAT FK configuration (Menu Favorites 1.9.1), Quick Tune / SWR Sweep (TX Bus 0.4.1, SWR Sweep 0.4.1), SWR Hold 0.1.1, and Manual SWR Plot 0.1.2 no longer treat an idle ATAS selection as an active ATAS tune. Active, queued, or transmitting ATAS cycles still block them. Simulator tested.
+
 ## 2026-12-16
 
 ### Added
