@@ -153,7 +153,7 @@ _observe:
 	and.b #0x40, r0l            ; hardware fault, not the HI-SWR overlay
 	bne .Ldone
 	mov.b @atas:24, r0l
-	and.b #0x70, r0l
+	and.b #0xb0, r0l
 	bne .Ldone
 	btst #7, @tuner:24
 	bne .Ldone

@@ -41,7 +41,7 @@ typedef struct {
     uint8_t panel_list_screen_flags;  /* 0xff2032 (bits 7,4 = lists) */
     uint8_t cat_control_flags;        /* 0xff2034 (bit 7 = CAT TX) */
     uint8_t panel_special_mode_flags; /* 0xff2045 (bit 7 special, 1 version) */
-    uint8_t atas_active_and_tx_flags; /* 0xff2054 (bits 6..4 = ATAS active/TX) */
+    uint8_t atas_active_and_tx_flags; /* 0xff2054 (bits 7,5,4 = ATAS queued/active/TX; bit 6 = selected) */
     uint8_t panel_enc1_raw;           /* 0xff241f (main VFO encoder count) */
     uint8_t debounced_key_matrix_1;   /* 0xff2411 (bits 3..4 = BAND/FAST) */
     uint8_t tx_meter_swr_bar;         /* 0xff2448 */
@@ -83,7 +83,7 @@ static inline uint8_t txb_can_start(const txb_state_t *s, uint8_t owner, int sho
     if ((s->panel_list_screen_flags & 0x90u) != 0u) return 0u;
     if ((s->panel_popup_screen_flags & 0xf8u) != 0u) return 0u;
     if ((s->wait_display_flags & 0x80u) != 0u) return 0u;
-    if ((s->atas_active_and_tx_flags & 0x70u) != 0u) return 0u;
+    if ((s->atas_active_and_tx_flags & 0xb0u) != 0u) return 0u;
     if ((s->wait_tuner_flags & 0x80u) != 0u) return 0u;
     if ((s->scan_status_flags & 0x80u) != 0u) return 0u;
     if ((s->quick_dial_rounding_flags & 0x80u) != 0u) return 0u;
@@ -129,7 +129,7 @@ static inline void txb_on_seq_poll(txb_state_t *s) {
         (s->debounced_key_matrix_1 & 0x18u) != 0u ||
         s->panel_enc1_raw != s->enc1_snap ||
         (s->swr_display_flags & 0x50u) != 0u ||
-        (s->atas_active_and_tx_flags & 0x70u) != 0u ||
+        (s->atas_active_and_tx_flags & 0xb0u) != 0u ||
         (s->wait_tuner_flags & 0x80u) != 0u ||
         (s->radio_mode_flags & 0x80u) != 0u ||
         s->tx_rx_seq_state >= 10u) goto abort_tune;

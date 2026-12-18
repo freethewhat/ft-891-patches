@@ -195,8 +195,19 @@ _main:
 	bne .Lbad:16
 	mov.b r0l, @provider_phase:24
 	mov.l er0, @provider_token:24
+	; Queued ATAS start (bit 7) blocks sweep; ATAS selected idle (bit 6) allows it.
 	mov.b #1, r0l
 	mov.b r0l, @held:24
+	mov.b #0xc0, r0l
+	mov.b r0l, @atas:24
+	mov.b #7, r0l
+	jsr @_scan_tool:24
+	mov.b @phase:24, r0l
+	bne .Lbad:16
+	mov.l @lease:24, er0
+	bne .Lbad:16
+	mov.b #0x40, r0l
+	mov.b r0l, @atas:24
 	mov.b #7, r0l
 	jsr @_scan_tool:24
 	mov.b @phase:24, r0l

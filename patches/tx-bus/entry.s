@@ -179,9 +179,9 @@ _txb_seq_poll:
 	and.b	#0x50, r0l
 	bne	.Lsp_abort:8
 
-	; Abort if ATAS, FC-50, or Service Alignment Mode becomes active.
+	; Abort if ATAS (queued/active/TX, not bit 6 selected), FC-50, or Service Alignment Mode becomes active.
 	mov.b	@atas_active_and_tx_flags:24, r0l
-	and.b	#0x70, r0l
+	and.b	#0xb0, r0l
 	bne	.Lsp_abort:8
 
 	mov.b	@wait_tuner_flags:24, r0l
@@ -341,7 +341,7 @@ _txb_power_cap:
 	bne	.Lno:16
 
 	mov.b	@atas_active_and_tx_flags:24, r0l
-	and.b	#0x70, r0l
+	and.b	#0xb0, r0l
 	bne	.Lno:16
 
 	mov.b	@wait_tuner_flags:24, r0l

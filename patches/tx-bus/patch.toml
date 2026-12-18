@@ -1,5 +1,5 @@
 name = "FT-891 MAIN TX Bus"
-version = "0.4.0"
+version = "0.4.1"
 bus_abi = 1
 note = "Foreground TX request and power-lock service for Quick Tune and SWR Sweep. No standalone trigger. Does not override stock PTT or ATAS. Simulator only."
 

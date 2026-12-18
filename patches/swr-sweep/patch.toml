@@ -1,5 +1,5 @@
 name = "FT-891 SWR Sweep"
-version = "0.4.0"
+version = "0.4.1"
 note = "Experimental MAIN + PANEL. SWEEP automatically transmits on 41 frequencies per pass. Click MULTI for one pass or hold and release to repeat until stopped. An assigned plain key requests one pass only. Bench only; not RF validated."
 requires = ["key-bus", "function-pages", "lifecycle-bus", "scratch-bus", "swr-meter", "swr-replay", "tx-bus"]
 

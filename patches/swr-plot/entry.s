@@ -208,7 +208,7 @@ _plot_event:
 	and.b #0x58, r0l
 	bne .Lgap:16
 	mov.b @atas:24, r0l
-	and.b #0x70, r0l
+	and.b #0xb0, r0l
 	bne .Lgap:16
 	btst #7, @tuner:24
 	bne .Lgap:16

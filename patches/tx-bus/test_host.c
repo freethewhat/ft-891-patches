@@ -44,5 +44,31 @@ int main(void) {
     s.tx_rx_seq_state = 0;
     txb_on_seq_poll(&s);
     assert(!s.active);
+
+    /* 0xFF2054 bit 6 = Menu 16-15 ATAS selected (idle); bits 7/5/4 = queued/active/TX. */
+    s.held_keys = 1;
+    s.atas_active_and_tx_flags = 0x40u;
+    assert(txb_can_start(&s, TXB_QUICK_TUNE, 0) == 1u);
+    txb_run_rx(&s, TXB_QUICK_TUNE);
+    assert(txb_status(&s, TXB_QUICK_TUNE) == (TXB_REQUEST | TXB_POWER_LOCK));
+    txb_on_seq_poll(&s);
+    assert(txb_status(&s, TXB_QUICK_TUNE) == (TXB_REQUEST | TXB_POWER_LOCK));
+    for (unsigned i = 0; i < 3; ++i) {
+        static const uint8_t busy_bits[3] = { 0x80u, 0x20u, 0x10u };
+        s.atas_active_and_tx_flags = (uint8_t)(0x40u | busy_bits[i]);
+        s.tx_rx_seq_state = 3;
+        txb_on_seq_poll(&s);
+        assert(txb_status(&s, TXB_QUICK_TUNE) == TXB_POWER_LOCK);
+        s.tx_rx_seq_state = 0;
+        txb_on_seq_poll(&s);
+        assert(!s.active);
+        assert(txb_can_start(&s, TXB_QUICK_TUNE, 0) == 0u);
+        s.atas_active_and_tx_flags = 0x40u;
+        txb_run_rx(&s, TXB_QUICK_TUNE);
+        assert(txb_status(&s, TXB_QUICK_TUNE) == (TXB_REQUEST | TXB_POWER_LOCK));
+    }
+    txb_cancel(&s, TXB_QUICK_TUNE);
+    txb_on_seq_poll(&s);
+    assert(!s.active);
     return 0;
 }

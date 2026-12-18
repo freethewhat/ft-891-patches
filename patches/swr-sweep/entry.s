@@ -373,7 +373,7 @@ _scan_turn:
 	and.b #0x58, r0l
 	bne .Lunsafe:16
 	mov.b @atas:24, r0l
-	and.b #0x70, r0l
+	and.b #0xb0, r0l
 	bne .Lunsafe:16
 	btst #7, @tuner:24
 	bne .Lunsafe:16
