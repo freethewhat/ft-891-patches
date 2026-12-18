@@ -6,7 +6,7 @@ for CW speed. Release F and the next plain turn goes back to the radio.
 There is no need to deselect DNR. Plain turns, pushes and long holds don't
 assign or invoke this shortcut.
 
-**0.6.0 · Simulator tested.** MAIN 01-10, requires [Key Bus](../key-bus/README.md).
+**0.6.1 · Simulator tested.** MAIN 01-10, requires [Key Bus](../key-bus/README.md).
 The earlier on-radio SPEED check in [#70](https://github.com/rwjblue/ft-891-patches/issues/70)
 doesn't qualify this version. See the [bench card](bench-card.md).
 
@@ -36,10 +36,9 @@ doesn't qualify this version. See the [bench card](bench-card.md).
   promptly push MULTI. After the beep, tap F to leave Menu. Reset and
   firmware version rows cannot be bound.
 - **Adjust:** On the normal RX screen (including while a DSP bar or value box
-  is open), hold F and turn MULTI. Keep holding F for more steps, even if the
-  value box times out. Release F to finish without opening F-LIST. The next
-  unshifted turn closes any toast, DSP bar, or Meter/AGC popup opened by Shift
-  MULTI and hands back to the original handler, even when it would do nothing.
+  is open), hold F and turn MULTI. Keep holding F for more steps. Releasing F
+  immediately dismisses any value box, DSP bar, or Meter/AGC popup opened by
+  Shift MULTI without opening F-LIST, and returns plain MULTI to the radio.
   During TX both turns defer to stock.
 
 Upgrading from 0.4 keeps any custom **shifted** assignment (such as `SPD`, `MON`,
@@ -89,7 +88,10 @@ The rotation hook at `0x00B98C` clears only our own temporary display focus
 Meter/AGC popups) before stock handoff, and allows shifted turns directly from
 an open DSP bar or toast while keeping external popups untouched on plain turns.
 The overlay hook at `0x022F6C` renders a Menu title
-and value or delegates a function adjustment to the stock renderer.
+and value or delegates a function adjustment to the stock renderer while `[F]`
+is held alone, and immediately closes Shift MULTI's own toast, DSP bar, or
+Meter/AGC popup as soon as `[F]` is released (leaving stock and `menu-favorites`
+popups untouched).
 
 ### Optional FK owner
 

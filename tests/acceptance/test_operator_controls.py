@@ -208,13 +208,14 @@ class RecommendedOperatorControlJourneys(RecommendedDistStack, RadioTestCase):
             14210000,
             "ft891_quickdial_fine default 10 kHz step on Quick Dial",
         )
-        # Shift MULTI while Quick Dial is active must adjust TX power (not frequency).
+        # Shift MULTI while Quick Dial is active must adjust TX power (not frequency),
+        # and releasing [F] immediately dismisses the Shift MULTI toast.
         with self.hold("F"):
             self.turn_multi(-2, step_ms=50, settle_ms=180)
         self.assertLess(_parse_int_cat(self.cat("PC;"), "PC"), 50)
         self.assertEqual(_parse_int_cat(self.cat("FA;"), "FA"), freq_after_qd)
-        self.tap("F")
         self.assert_on_operating_screen()
+        self.assert_no_toast(board="panel")
         self.assert_wdt_healthy()
 
     def test_multi_slot_profiles_and_live_cat_fk_without_reboot(self) -> None:
@@ -299,7 +300,7 @@ class RecommendedOperatorControlJourneys(RecommendedDistStack, RadioTestCase):
             steps=(1, 1, -1),
             toast_substr="MONI",
             hold_modifier="F",
-            dismiss="f",
+            dismiss="release",
         )
         self.assert_wdt_healthy()
 
@@ -334,7 +335,7 @@ class RecommendedModeKeysJourneys(RecommendedModeKeysStack, RadioTestCase):
             steps=(-1, -1, 1),
             toast_substr="AUTO:HF OTHER",
             hold_modifier="F",
-            dismiss="f",
+            dismiss="release",
         )
 
         # Favorite [F]+[A] = SPD multi-turn on modekeys stack while plain [A] is NOT SPD (switch back to SSB).

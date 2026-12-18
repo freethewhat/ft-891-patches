@@ -1675,6 +1675,19 @@ class RadioTestCase(unittest.TestCase):
             self.tap("MULTI")
         elif dismiss == "f":
             self.tap("F")
+        elif dismiss == "release":
+            if hold_modifier is None:
+                raise ValueError("dismiss='release' requires hold_modifier")
+            self.wait_until(
+                lambda: (
+                    self.toast(board="panel") is None
+                    and (self.ram(MAIN_PANEL_POPUP_FLAGS)[0] & 0x18) == 0
+                    and int.from_bytes(self.ram(0xFF247E, 2), "big") == 0
+                ),
+                timeout_ms=500,
+                poll_ms=50,
+                description="Shift MULTI popup dismissal on modifier release",
+            )
         elif dismiss == "timeout":
             self.wait_until(
                 lambda: (

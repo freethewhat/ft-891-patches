@@ -440,10 +440,6 @@ _main:
 	mov.l	#0x02000000, er0
 	mov.l	er0, @debounced_key_matrix:24
 	jsr	@_sm_multi_knob
-	sub.l	er0, er0
-	mov.l	er0, @debounced_key_matrix:24
-	mov.b	r0l, @active_key_code:24
-	mov.b	r0l, @key_event_flags:24
 	mov.b	@last_adjust_temp_id:24, r0l
 	cmp.b	#10, r0l
 	bne	.Lfail_1:16
@@ -454,7 +450,7 @@ _main:
 	cmp.b	#0xfe, r0l
 	bne	.Lfail_1:16
 
-	; Toast overlay temporarily reveals WDH (10) to stock toast renderer & restores 0xfe
+	; While [F] is held, toast overlay temporarily reveals WDH (10) & restores 0xfe
 	mov.l	#toast_buf, er3
 	jsr	@_sm_toast_overlay
 	mov.b	@stock_toast_calls:24, r0l
@@ -467,12 +463,34 @@ _main:
 	cmp.b	#0xfe, r0l
 	bne	.Lfail_1:16
 
+	; Release [F]: next overlay frame dismisses 0xfe toast immediately
+	sub.l	er0, er0
+	mov.l	er0, @debounced_key_matrix:24
+	mov.b	r0l, @active_key_code:24
+	mov.b	r0l, @key_event_flags:24
+	mov.l	#toast_buf, er3
+	jsr	@_sm_toast_overlay
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	bne	.Lfail_1:16
+	mov.w	@softkey_focus_timer:24, r0
+	bne	.Lfail_1:16
+
 	; Regression: external recall of SAME func_id (WDH = 10) while focused on
 	; adjustable soft key B (WDH/MON) replaces 0xfe -> next plain MULTI keeps temp focus
+	mov.b	#0x02, r0l
+	mov.b	r0l, @cw_edit_and_list_flags:24
+	mov.w	#200, r0
+	mov.w	r0, @softkey_focus_timer:24
 	mov.b	#1, r0l			; focus B (adjustable)
 	mov.b	r0l, @softkey_and_scope_flags:24
 	mov.b	#10, r0l		; menu-favorites recalled WDH (10 != 0xfe)
 	mov.b	r0l, @softkey_temp_func_id:24
+	mov.l	#toast_buf, er3
+	jsr	@_sm_toast_overlay	; must NOT dismiss external temp focus!
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	beq	.Lfail_2:16
 	jsr	@_sm_multi_knob
 	mov.b	@last_adjust_temp_id:24, r0l
 	cmp.b	#10, r0l
@@ -854,22 +872,35 @@ _main:
 	mov.b	r0l, @adjust_popup:24
 	sub.l	er0, er0
 	mov.l	er0, @debounced_key_matrix:24
+	; Releasing [F] closes our 0x534d DSP bar on the very next overlay frame
+	mov.l	#toast_buf, er3
+	jsr	@_sm_toast_overlay
+	mov.b	@aux_close_calls:24, r0l
+	cmp.b	#2, r0l
+	bne	.Lfail_11:16
+	mov.b	@panel_popup_screen_flags:24, r0l
+	bne	.Lfail_11:16
+	mov.b	@sm_ram_toast_entry:24, r0l
+	cmp.b	#0xff, r0l
+	bne	.Lfail_11:16
 	jsr	@_sm_multi_knob
 	mov.b	@aux_close_calls:24, r0l
 	cmp.b	#2, r0l
 	bne	.Lfail_11:16
 	mov.b	@last_adjust_popup_flags:24, r0l
 	bne	.Lfail_11:16
-	mov.b	@sm_ram_toast_entry:24, r0l
-	cmp.b	#0xff, r0l
-	bne	.Lfail_11:16
 
-	; Stock DSP bar (timer=200) stays open on plain turn; [F] press marks
-	; sm_f_state=1 so immediate [F]+turn closes plain bar & fires Shift MULTI.
+	; Stock DSP bar (timer=200) stays open on overlay frames and plain turns;
+	; [F] press marks sm_f_state=1 so immediate [F]+turn closes plain bar & fires Shift MULTI.
 	mov.b	#0x08, r0l
 	mov.b	r0l, @panel_popup_screen_flags:24
 	mov.w	#200, r0
 	mov.w	r0, @panel_aux_popup_timer:24
+	mov.l	#toast_buf, er3
+	jsr	@_sm_toast_overlay
+	mov.b	@aux_close_calls:24, r0l
+	cmp.b	#2, r0l
+	bne	.Lfail_11:16
 	jsr	@_sm_multi_knob
 	mov.b	@aux_close_calls:24, r0l
 	cmp.b	#2, r0l
@@ -924,19 +955,34 @@ _main:
 	mov.b	r0l, @adjust_popup:24
 	sub.l	er0, er0
 	mov.l	er0, @debounced_key_matrix:24
-	jsr	@_sm_multi_knob		; plain handback closes 0x10
+	mov.l	#toast_buf, er3
+	jsr	@_sm_toast_overlay	; [F] release closes owned 0x10 immediately
+	mov.b	@magc_close_calls:24, r0l
+	cmp.b	#2, r0l
+	bne	.Lfail_11:16
+	mov.b	@panel_popup_screen_flags:24, r0l
+	bne	.Lfail_11:16
+	mov.b	@sm_ram_toast_entry:24, r0l
+	cmp.b	#0xff, r0l
+	bne	.Lfail_11:16
+	jsr	@_sm_multi_knob		; subsequent plain turn sees clean screen
 	mov.b	@magc_close_calls:24, r0l
 	cmp.b	#2, r0l
 	bne	.Lfail_11:16
 	mov.b	@last_adjust_popup_flags:24, r0l
 	bne	.Lfail_11:16
-	; Foreign MTR (type=0) must stay open even if toast_entry were 0xce
+	; Foreign MTR (type=0) must stay open on overlay and plain turn even if toast_entry were 0xce
 	mov.b	#0xce, r0l
 	mov.b	r0l, @sm_ram_toast_entry:24
 	mov.b	#0x10, r0l
 	mov.b	r0l, @panel_popup_screen_flags:24
 	sub.b	r0l, r0l
 	mov.b	r0l, @panel_meter_agc_popup_type:24
+	mov.l	#toast_buf, er3
+	jsr	@_sm_toast_overlay
+	mov.b	@magc_close_calls:24, r0l
+	cmp.b	#2, r0l
+	bne	.Lfail_11:16
 	jsr	@_sm_multi_knob
 	mov.b	@magc_close_calls:24, r0l
 	cmp.b	#2, r0l

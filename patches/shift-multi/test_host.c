@@ -104,16 +104,21 @@ static void test_shifted_menu_dial_and_toast(void) {
     sm_multi_knob_turn(&s);
     assert(s.menu_edit_step_calls == 2u && !s.stock_adjust_calls);
 
-    /* Releasing [F] and turning plain MULTI clears 0xfe so stock resumes */
+    /* Releasing [F] immediately dismisses our 0xfe toast on the next overlay
+     * frame, while leaving external/stock toasts untouched. */
     s.key_event_flags = 0u;
     s.active_key_code = 0u;
     s.debounced_key_matrix = 0u;
+    assert(!sm_toast_overlay(&s));
+    assert((s.cw_edit_and_list_flags & SM_CW_TEMP_FUNC_BIT) == 0u);
+    assert(s.softkey_focus_timer == 0u);
+    assert(s.stock_toast_calls == 1u);
+
+    /* Subsequent plain MULTI turn hands straight to stock */
     sm_multi_knob_turn(&s);
     assert(s.stock_adjust_calls == 1u);
     assert((s.last_stock_adjust_cw_flags & SM_CW_TEMP_FUNC_BIT) == 0u);
     assert(s.softkey_focus_timer == 0u);
-    assert(!sm_toast_overlay(&s));
-    assert(s.stock_toast_calls == 1u);
 
     /* A new, consumed F press cannot inherit the prior hold. */
     s.active_key_code = SM_KEY_F;
@@ -312,19 +317,24 @@ static void test_dsp_bar_and_agc_popup_ownership_and_handback(void) {
     assert(s.popup_aux_close_calls == 1u);
     assert(s.panel_aux_popup_timer == SM_AUX_TIMER_SENTINEL);
 
-    /* Release [F] and turn plain MULTI -> closes our DSP bar immediately */
+    /* Release [F]: next overlay frame closes our 0x534d DSP bar immediately
+     * without waiting for a plain MULTI turn, while stock timer=200 stays open. */
     s.active_key_code = 0u;
     s.debounced_key_matrix = 0u;
     s.key_dispatch_state = 0u;
-    sm_multi_knob_turn(&s);
+    assert(!sm_toast_overlay(&s));
     assert(s.popup_aux_close_calls == 2u);
-    assert((s.last_stock_adjust_popup_flags & 0x08u) == 0u);
+    assert((s.panel_popup_screen_flags & 0x08u) == 0u);
     assert(s.panel_aux_popup_timer == 0u);
     assert(s.toast_entry == 0xffu);
 
-    /* Stock/favorite DSP bar (timer=200 != 0x534d) is untouched on plain turn */
+    /* Stock/favorite DSP bar (timer=200 != 0x534d) stays untouched on both
+     * overlay frames and plain MULTI turns. */
     s.panel_popup_screen_flags = 0x08u;
     s.panel_aux_popup_timer = 200u;
+    assert(!sm_toast_overlay(&s));
+    assert(s.popup_aux_close_calls == 2u);
+    assert((s.panel_popup_screen_flags & 0x08u) != 0u);
     sm_multi_knob_turn(&s);
     assert(s.popup_aux_close_calls == 2u);
     assert((s.last_stock_adjust_popup_flags & 0x08u) != 0u);
@@ -372,19 +382,22 @@ static void test_dsp_bar_and_agc_popup_ownership_and_handback(void) {
     assert(s.last_stock_adjust_temp_id == 14u);
     assert((s.panel_popup_screen_flags & 0x10u) != 0u);
 
-    /* Immediate plain MULTI closes AGC popup and hands back to stock */
+    /* Releasing [F] closes owned AGC popup immediately on the next overlay frame */
     s.active_key_code = 0u;
     s.debounced_key_matrix = 0u;
     s.key_dispatch_state = 0u;
-    sm_multi_knob_turn(&s);
+    assert(!sm_toast_overlay(&s));
     assert(s.popup_meter_agc_close_calls == 2u);
-    assert((s.last_stock_adjust_popup_flags & 0x10u) == 0u);
+    assert((s.panel_popup_screen_flags & 0x10u) == 0u);
     assert(s.toast_entry == 0xffu);
 
-    /* Foreign MTR popup (type 0 != AGC) is not closed by Shift MULTI */
+    /* Foreign MTR popup (type 0 != AGC) is not closed on overlay or plain turn */
     s.toast_entry = 0xceu;
     s.panel_popup_screen_flags = 0x10u;
     s.panel_meter_agc_popup_type = 0u;
+    assert(!sm_toast_overlay(&s));
+    assert(s.popup_meter_agc_close_calls == 2u);
+    assert((s.panel_popup_screen_flags & 0x10u) != 0u);
     sm_multi_knob_turn(&s);
     assert(s.popup_meter_agc_close_calls == 2u);
     assert((s.last_stock_adjust_popup_flags & 0x10u) != 0u);

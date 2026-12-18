@@ -458,6 +458,63 @@ dispatch_binding:
 	rts
 
 ; ---------------------------------------------------------------------------
+; Internal helper: close_own_popup
+;   Closes only Shift MULTI-owned temporary display focus:
+;     - 0xfe sentinel value-box toast (cw_edit_and_list_flags bit 1 + 0xfe)
+;     - 0x534d sentinel DSP-bar popup (panel_popup_screen_flags bit 3 + 0x534d)
+;     - Owned Meter/AGC popup (panel_popup_screen_flags bit 4 + matching entry)
+;   External/stock/favorite popups stay untouched.
+;   Clobbers er0..er3; preserves er4..er6.
+; ---------------------------------------------------------------------------
+close_own_popup:
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	btst	#1, r0l
+	beq	.Lcop_chk_aux:8
+	mov.b	@softkey_temp_func_id:24, r0l
+	cmp.b	#0xfe, r0l
+	bne	.Lcop_chk_aux:8
+	bclr	#1, @cw_edit_and_list_flags:24
+	sub.w	r0, r0
+	mov.w	r0, @softkey_focus_timer:24
+
+.Lcop_chk_aux:
+	mov.b	@panel_popup_screen_flags:24, r0l
+	btst	#3, r0l
+	beq	.Lcop_chk_magc:8
+	mov.w	@panel_aux_popup_timer:24, r0
+	cmp.w	#0x534d, r0
+	bne	.Lcop_chk_magc:8
+	bsr	close_aux_popup:16
+	mov.b	#0xff, r0l
+	mov.b	r0l, @sm_ram_toast_entry:24
+	rts
+
+.Lcop_chk_magc:
+	mov.b	@panel_popup_screen_flags:24, r0l
+	btst	#4, r0l
+	beq	.Lcop_done:8
+	mov.w	@sm_ram_magic:24, r0
+	cmp.w	#0x1d1e, r0
+	bne	.Lcop_done:8
+	mov.b	@panel_meter_agc_popup_type:24, r1l
+	cmp.b	#2, r1l
+	bhs	.Lcop_done:8
+	shll.b	r1l			; 0 -> 0, 1 -> 2
+	add.b	#0xcc, r1l		; 0xcc (MTR) or 0xce (AGC)
+	mov.b	@sm_ram_toast_entry:24, r0l
+	cmp.b	r1l, r0l
+	bne	.Lcop_done:8
+	stm.l	er4-er6, @-er7
+	jsr	@panel_popup_meter_agc_close:24
+	ldm.l	@er7+, er4-er6
+	sub.w	r0, r0
+	mov.w	r0, @panel_meter_agc_popup_timer:24
+	mov.b	#0xff, r0l
+	mov.b	r0l, @sm_ram_toast_entry:24
+.Lcop_done:
+	rts
+
+; ---------------------------------------------------------------------------
 ; Hook 1 (0x00b98c, jsr): _sm_multi_knob
 ;   Replaces call to multi_knob_adjust_dispatch inside multi_knob_route_dispatch.
 ; ---------------------------------------------------------------------------
@@ -467,57 +524,9 @@ _sm_multi_knob:
 	mov.l	er2, @-er7
 	mov.l	er3, @-er7
 
-	; Never pass our private 0xfe ID to stock, even if TX interrupted a
-	; toast. The sentinel only owns display focus, not the held key.
-	mov.b	@cw_edit_and_list_flags:24, r0l
-	btst	#1, r0l
-	beq	.Lmk_chk_aux:8
-	mov.b	@softkey_temp_func_id:24, r0l
-	cmp.b	#0xfe, r0l
-	bne	.Lmk_chk_aux:8
-	bclr	#1, @cw_edit_and_list_flags:24
-	sub.w	r0, r0
-	mov.w	r0, @softkey_focus_timer:24
-
-.Lmk_chk_aux:
-	; Close our own DSP-bar popup (bit 3 + 0x534d timer sentinel) before
-	; routing so an unshifted turn hands back to plain MULTI immediately
-	; while stock/favorite DSP bars (timer 200) stay untouched.
-	mov.b	@panel_popup_screen_flags:24, r0l
-	btst	#3, r0l
-	beq	.Lmk_chk_magc:8
-	mov.w	@panel_aux_popup_timer:24, r0
-	cmp.w	#0x534d, r0
-	bne	.Lmk_chk_magc:8
-	bsr	close_aux_popup:16
-	mov.b	#0xff, r0l
-	mov.b	r0l, @sm_ram_toast_entry:24
-	bra	.Lmk_guard:8
-
-.Lmk_chk_magc:
-	; Close our own Meter/AGC popup (bit 4 + matching sm_ram_toast_entry)
-	; so repeated shifted turns stay owned and plain turns hand back.
-	mov.b	@panel_popup_screen_flags:24, r0l
-	btst	#4, r0l
-	beq	.Lmk_guard:8
-	mov.w	@sm_ram_magic:24, r0
-	cmp.w	#0x1d1e, r0
-	bne	.Lmk_guard:8
-	mov.b	@panel_meter_agc_popup_type:24, r1l
-	cmp.b	#2, r1l
-	bhs	.Lmk_guard:8
-	shll.b	r1l			; 0 -> 0, 1 -> 2
-	add.b	#0xcc, r1l		; 0xcc (MTR) or 0xce (AGC)
-	mov.b	@sm_ram_toast_entry:24, r0l
-	cmp.b	r1l, r0l
-	bne	.Lmk_guard:8
-	stm.l	er4-er6, @-er7
-	jsr	@panel_popup_meter_agc_close:24
-	ldm.l	@er7+, er4-er6
-	sub.w	r0, r0
-	mov.w	r0, @panel_meter_agc_popup_timer:24
-	mov.b	#0xff, r0l
-	mov.b	r0l, @sm_ram_toast_entry:24
+	; Never pass our private 0xfe ID or leave our own popup open before
+	; routing an unshifted turn back to stock.
+	bsr	close_own_popup:16
 
 .Lmk_guard:
 	; Never run an editor during TX. A consumed key also belongs to stock,
@@ -598,6 +607,15 @@ _sm_toast_overlay:
 	mov.l	er2, @-er7
 	mov.l	er3, @-er7
 
+	; Hold-to-adjust: once [F] is no longer held alone, immediately dismiss
+	; Shift MULTI's own toast, DSP bar, or Meter/AGC popup on the next frame.
+	mov.l	@debounced_key_matrix:24, er0
+	cmp.l	#0x02000000, er0
+	beq	.Lto_active:8
+	bsr	close_own_popup:16
+	bra	.Lto_stock:16
+
+.Lto_active:
 	mov.w	@softkey_focus_timer:24, r0
 	cmp.w	#0, r0
 	beq	.Lto_stock:16
