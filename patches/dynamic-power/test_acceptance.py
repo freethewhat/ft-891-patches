@@ -94,9 +94,8 @@ class DynamicPowerFullStackTests(RadioTestCase):
                 expected[slot] += step
                 self._assert_shift_multi_power(auto_title, expected[slot])
                 self.assert_ram(POWER_REGS, bytes(expected))
-        self.tap("F")
         self.assert_on_operating_screen()
-        self.assertIsNone(self.toast(board="panel"))
+        self.assert_no_toast(board="panel")
 
     def test_mods_pwr_plain_key_and_fav_resolve_all_six_buckets_and_split(self):
         # 1. Open MODS -> PWR and bind to plain SSB A (hold A), FAV B (F+B), and Shift MULTI (F+MULTI).

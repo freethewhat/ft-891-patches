@@ -74,6 +74,7 @@ class DialFeedback:
                 self.assert_toast(f"{speed}wpm", board="panel")
                 self.assert_lcd_changed(before, region=(36, 16, 92, 22))
         self.assert_on_operating_screen()
+        self.assert_no_toast(board="panel")
         self.assert_ram(HF_SSB_PWR, bytes([50]))
         self.power_cycle()
         self.assert_cat("KS;", "KS022;")
@@ -216,7 +217,8 @@ class ShiftMultiAcceptanceTests(DialFeedback, RadioTestCase):
                 self.assertEqual(lines[:14].strip(), title.encode())
                 self.assertEqual(lines[14:].strip(), f"{before - 1}W".encode())
                 self.assert_ram(addr, bytes([before - 1]))
-            self.tap("F")  # dismiss the active toast before the next preview
+            self.assert_on_operating_screen()
+            self.assert_no_toast(board="panel")
             self.assert_fram(FRAM_SM_BASE, b"\xff" * 3)
             if cat_check:
                 self.assert_cat(cat_check, f"PC{before - 1:03};")
@@ -229,7 +231,8 @@ class ShiftMultiAcceptanceTests(DialFeedback, RadioTestCase):
             self.assert_sub_line("MLT:50M PWR", board="panel")
             self.turn_multi(-1)
             self.assert_toast("AUTO:50M OTHER", board="panel")
-        self.tap("F")
+        self.assert_on_operating_screen()
+        self.assert_no_toast(board="panel")
         self.assert_fram(FRAM_SM_BASE, b"M\xca\x84")
 
         # Explicit v0.5 ('S', 0xca, 0x84) stays fixed to 16-01 even on 6m CW across reboot.
@@ -249,6 +252,8 @@ class ShiftMultiAcceptanceTests(DialFeedback, RadioTestCase):
             lines = self.operating_payload(board="panel")[offset : offset + 28]
             self.assertEqual(lines[:14].strip(), b"HF SSB PWR")
             self.assertEqual(lines[14:].strip(), f"{hf_ssb_before - 1}W".encode())
+        self.assert_on_operating_screen()
+        self.assert_no_toast(board="panel")
         self.assert_ram(HF_SSB_PWR, bytes([hf_ssb_before - 1]))
         self.assert_ram(0xFF8DD1, bytes([sixm_cw_before]))
         self.assert_fram(FRAM_SM_BASE, b"S\xca\x84")
@@ -335,15 +340,26 @@ class ShiftMultiAcceptanceTests(DialFeedback, RadioTestCase):
                     if shifted:
                         with self.hold("F"):
                             self.turn_multi(1)
+                            self.assert_ram(0xFF900B, bytes([tag]))
+                            if fid in (10, 14):  # stock popup, not a temporary toast
+                                self.assertFalse(self.ram(0xFF2024)[0] & 2)
+                                self.assertTrue(
+                                    self.ram(0xFF2031)[0]
+                                    & (0x08 if fid == 10 else 0x10)
+                                )
                     else:
                         self.turn_multi(1)
                     if not shifted:
                         self.assertEqual(self.cat(query), before)
                         continue
                     self.assertNotEqual(self.cat(query), before)
-                    self.assert_ram(0xFF900B, bytes([tag]))
-                    if fid in (10, 14):  # stock bar, not a temporary toast
-                        self.assertFalse(self.ram(0xFF2024)[0] & 2)
+                    # Releasing [F] immediately dismisses Shift MULTI's popup/toast.
+                    self.assert_on_operating_screen()
+                    self.assert_no_toast(board="panel")
+                    self.assertEqual(self.ram(0xFF2031)[0] & 0x18, 0)
+                    self.assertEqual(self.ram(0xFF247E, 2), b"\x00\x00")
+                    if fid in (10, 14):
+                        self.assert_ram(0xFF900B, b"\xff")
 
     def test_shifted_menu_edits_preserve_cursor(self):
         for target in (0x84, 0x0C):  # 16-01, 04-01
@@ -601,14 +617,20 @@ class ShiftMultiAcceptanceTests(DialFeedback, RadioTestCase):
         self.assert_cat("ML1;", "ML1022;")
         self.assert_cat("SH0;", w2)
 
-        # 3. Tapping plain [B] (DNR) after a Shift MULTI WDH turn takes over the
-        #    DSP bar (timer 200 != 0x534d) so plain MULTI adjusts DNR, not WDH.
+        # 3. Releasing [F] immediately closes Shift MULTI's WDH DSP bar (0x534d),
+        #    and tapping plain [B] (DNR) opens a stock DSP bar (timer 200) that
+        #    stays open across frames and plain MULTI turns.
         self.cat("NR00;RL005;IS01+0000;")
         with self.hold("F"):
             self.turn_multi(1)
+            self.assertEqual(self.ram(0xFF247E, 2), b"SM")
+            self.assertTrue(self.ram(0xFF2031)[0] & 0x08)
         w3 = self.cat("SH0;")
-        self.assertEqual(self.ram(0xFF247E, 2), b"SM")
+        self.assertEqual(self.ram(0xFF247E, 2), b"\x00\x00")
+        self.assertEqual(self.ram(0xFF2031)[0] & 0x08, 0)
         self.tap("B")  # focuses DNR and turns it ON (timer = 200)
+        self.advance(200)
+        self.assertTrue(self.ram(0xFF2031)[0] & 0x08)
         self.turn_multi(1)
         self.assertEqual(self.cat("SH0;"), w3)
         self.assertNotEqual(self.cat("RL0;"), "RL005;")

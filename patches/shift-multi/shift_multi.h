@@ -329,14 +329,7 @@ static inline void sm_dispatch_binding(ShiftMultiState *s, uint8_t entry) {
     s->softkey_focus_timer = 200u;
 }
 
-static inline void sm_multi_knob_turn(ShiftMultiState *s) {
-    bool continuing = s->active_key_code == SM_KEY_F &&
-                      s->debounced_key_matrix == SM_MATRIX_F_ONLY &&
-                      s->key_dispatch_state != 2u &&
-                      s->f_state == SM_TURN;
-    /* Before any handoff to stock, clear only our own temporary display focus
-     * (0xfe toast sentinel, 0x534d DSP-bar timer sentinel, or owned Meter/AGC
-     * popup). External/stock/favorite popups stay untouched. */
+static inline void sm_close_own_popup(ShiftMultiState *s) {
     if ((s->cw_edit_and_list_flags & SM_CW_TEMP_FUNC_BIT) != 0u &&
         s->softkey_temp_func_id == SM_TOAST_SENTINEL) {
         s->cw_edit_and_list_flags =
@@ -356,6 +349,17 @@ static inline void sm_multi_knob_turn(ShiftMultiState *s) {
         s->popup_meter_agc_close_calls++;
         s->toast_entry = 0xffu;
     }
+}
+
+static inline void sm_multi_knob_turn(ShiftMultiState *s) {
+    bool continuing = s->active_key_code == SM_KEY_F &&
+                      s->debounced_key_matrix == SM_MATRIX_F_ONLY &&
+                      s->key_dispatch_state != 2u &&
+                      s->f_state == SM_TURN;
+    /* Before any handoff to stock, clear only our own temporary display focus
+     * (0xfe toast sentinel, 0x534d DSP-bar timer sentinel, or owned Meter/AGC
+     * popup). External/stock/favorite popups stay untouched. */
+    sm_close_own_popup(s);
     if ((s->wait_display_flags & 0x80u) ||
         (s->debounced_key_matrix && (s->key_event_flags & SM_KEY_SUPPRESS_BIT) && !continuing)) goto stock;
 
@@ -385,6 +389,12 @@ static inline bool sm_toast_overlay_with_labels(
     const uint8_t formatted_value[14],
     const uint8_t stock_title[14]
 ) {
+    if (s->debounced_key_matrix != SM_MATRIX_F_ONLY) {
+        sm_close_own_popup(s);
+        s->stock_toast_calls++;
+        s->last_stock_toast_temp_id = s->softkey_temp_func_id;
+        return false;
+    }
     if (s->softkey_focus_timer != 0u &&
         (s->cw_edit_and_list_flags & SM_CW_TEMP_FUNC_BIT) != 0u &&
         s->softkey_temp_func_id == SM_TOAST_SENTINEL &&

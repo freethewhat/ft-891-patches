@@ -119,11 +119,9 @@ class RecommendedPackAcceptanceTests(RecommendedDistStack, RadioTestCase):
             # MAIN may be rebuilding the next frame; read the displayed one.
             self.assert_toast("AUTO:HF SSB", board="panel")
         self.assertLess(int(self.cat("PC;")[2:5]), before_watts)
-        # Dismiss the active live toast cleanly (stock FT-891 uses the first keypress
-        # while a toast is open to clear softkey_focus_timer rather than open F-LIST).
-        self.tap("F")
+        # Releasing [F] immediately dismisses Shift MULTI's live toast cleanly.
         self.assert_on_operating_screen()
-        self.assert_no_toast()
+        self.assert_no_toast(board="panel")
 
         # 3. Recall a favorite via menu-favorites ([F] + [A] -> 04-01) and return
         self.chord("F", "A")

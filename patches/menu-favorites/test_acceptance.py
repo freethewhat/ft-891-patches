@@ -1571,14 +1571,17 @@ class MultiCATTests(MultiLayout, RadioTestCase):
         self.assertFalse(self.ram(0xFF2024)[0] & 2)
         with self.hold("F"):
             self.turn_multi(-1)
-        self.assertNotEqual(self.cat("EX1603;"), pwr_before)
-        self.assert_ram(0xFF2426, bytes([0xFE]))
-        self.assertTrue(self.ram(0xFF2024)[0] & 2)
-        self.assertEqual(self.cat("KS;"), "KS013;")
-        # Subsequent ticks leave shift-multi's 0xfe sentinel intact.
-        self.advance(50)
-        self.assert_ram(0xFF2426, bytes([0xFE]))
-        self.assertTrue(self.ram(0xFF2024)[0] & 2)
+            self.assertNotEqual(self.cat("EX1603;"), pwr_before)
+            self.assert_ram(0xFF2426, bytes([0xFE]))
+            self.assertTrue(self.ram(0xFF2024)[0] & 2)
+            self.assertEqual(self.cat("KS;"), "KS013;")
+            # Subsequent ticks while [F] stays held leave shift-multi's 0xfe sentinel intact.
+            self.advance(50)
+            self.assert_ram(0xFF2426, bytes([0xFE]))
+            self.assertTrue(self.ram(0xFF2024)[0] & 2)
+        # Releasing [F] immediately dismisses shift-multi's 0xfe toast.
+        self.assertFalse(self.ram(0xFF2024)[0] & 2)
+        self.assert_no_toast(board="panel")
 
 
 class IncompatibleMultiCATTests(RadioTestCase):
