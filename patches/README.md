@@ -113,6 +113,11 @@ in the client manifest, not as overlapping physical RAM allocations. The
   stop and report an ATAS-120A tune like TNR (`AC002;` / `AC012;` from Hamlib
   and flrig, `AC000;` to stop, `AC;` reports `AC002;` / `AC000;`).
   **A CAT start transmits.** Other tuner selections keep stock `AC`.
+- [SSB Voice-Memory CQ Repeat](voice-memory-repeat/README.md) lets a short press
+  of `[A]`/`[B]`/`[C]` (assigned to `CH1`–`CH5`, on Page 1 or Page 2) play once
+  (stock) and a long hold (~1 s) repeat up to 5 times on USB/LSB simplex using
+  F-LIST **`PB`** and Menu `04-04 BEACON INTERVAL` (F-LIST stays 100% stock;
+  Badge Bus readout; instant cancel on keys/MULTI/PTT/dial/fault). **Draft simulator-only prototype; transmits.**
 
 ## Separate MAIN experiment
 
@@ -160,6 +165,7 @@ conflict is declared, not that every combination has been tested.
 | [`swr-replay`](swr-replay/patch.toml) · [test](swr-replay/bench-card.md) | `0.3.0` | Simulator tested | PANEL: 1794 | 0 | 0 | — | — |
 | [`swr-sweep`](swr-sweep/patch.toml) · [test](swr-sweep/bench-card.md) | `0.4.1` | Simulator tested | MAIN: 3035 | 52 | 0 | key-bus, function-pages, lifecycle-bus, scratch-bus, swr-meter, swr-replay, tx-bus | — |
 | [`tx-bus`](tx-bus/patch.toml) · [test](tx-bus/bench-card.md) | `0.4.1` | Simulator tested | MAIN: 1052 | 6 | 0 | — | — |
+| [`voice-memory-repeat`](voice-memory-repeat/patch.toml) · [test](voice-memory-repeat/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 2072 | 22 | 0 | key-bus, lifecycle-bus, badge-bus | — |
 
 ### MAIN bus consumers
 
@@ -169,6 +175,7 @@ conflict is declared, not that every combination has been tested.
 | [`scratch-bus`](scratch-bus/patch.toml) | 1 | 0 | — | — | — |
 | [`swr-plot`](swr-plot/patch.toml) | 1 | 5 | 1 | 4 | 52 |
 | [`swr-sweep`](swr-sweep/patch.toml) | 1 | 6 | 1 | 5 | 64 |
+| [`voice-memory-repeat`](voice-memory-repeat/patch.toml) | 1 | 1 | — | — | — |
 
 ### Key bus consumers
 
@@ -185,5 +192,6 @@ Zero-based indexes in each [key table](key-bus/README.md).
 | [`softkey-pages`](softkey-pages/patch.toml) | — | — | — | — | 4 | 1 | 3 | — |
 | [`swr-plot`](swr-plot/patch.toml) | — | — | — | — | — | — | — | — |
 | [`swr-sweep`](swr-sweep/patch.toml) | — | — | — | — | — | — | 0 | 1 |
+| [`voice-memory-repeat`](voice-memory-repeat/patch.toml) | — | — | — | — | — | — | 6 | 3 |
 
 <!-- catalog:end -->

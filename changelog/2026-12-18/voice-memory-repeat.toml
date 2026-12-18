@@ -1,0 +1,5 @@
+audience = "operator"
+section = "Added"
+summary = "SSB Voice-Memory CQ Repeat: assign CH1–CH5 to [A], [B], or [C] (on stock soft keys, Soft-key pages P1/P2, or modekeys) and short-press to play once (stock) or long-hold (~1 s) on USB/LSB simplex with F-LIST PB on and Menu 04-04 BEACON INTERVAL non-zero to repeat up to 5 times with Badge Bus readout (RP1–RP5 / TX or countdown). F-LIST stays stock, Shift favorites stay one-shot, and any key press, MULTI turn, PTT, dial/frequency/mode/split/PB change, fault, or empty slot cancels immediately. Simulator only; transmits."
+mods = ["voice-memory-repeat"]
+links = ["https://github.com/rwjblue/ft-891-patches/issues/103"]

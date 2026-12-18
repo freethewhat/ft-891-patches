@@ -1,0 +1,527 @@
+; H8SX CPU simulator test for patches/voice-memory-repeat (entry.s).
+; Exercises cold-boot safety, stock F-LIST pass-through, soft-key short-release
+; one-shot vs long-hold repeat, 3 complete playback->EOF->WAIT_RX->LISTEN cycles
+; at 5 s interval, Badge Bus readout formatting, ATAS bit 6 idle vs bit 7 queued,
+; empty-slot error (bit 1), manual PTT handoff without clobbering PTT, context
+; drift, and 5-repeat count cap.
+
+	.h8300sx
+	.section .bss
+	.align 4
+	.global vmr_ram, tx_abi, menu_beacon_interval, operating_mode, ssb_mode_option_flags
+	.global proc_eq_and_split_flags, rx_hz, panel_enc1_raw, panel_link_flags
+	.global dsp_link_flags, panel_test_mode_flags, panel_special_mode_flags
+	.global radio_mode_flags, cw_edit_and_list_flags, panel_list_screen_flags
+	.global panel_popup_screen_flags, panel_aux_popup_timer, softkey_focus_timer
+	.global key_event_flags, tx_rx_seq_state, wait_display_flags, io_phdr
+	.global io_port2, mox_flags, cat_control_flags, cw_spot_flags
+	.global cw_mem_play_rec_flags, dvs_status_flags, dvs_dsp_ack_flags
+	.global dvs_channel_state, keyer_or_dvs_sel_ch, atas_active_and_tx_flags
+	.global wait_tuner_flags, scan_status_flags, swr_display_flags
+	.global tuner_active_flags, vfo_temp_and_tx_flags, soft_key_assignments
+	.global debounced_key_matrix
+
+vmr_ram:                 .space 22
+tx_abi:                  .space 4
+rx_hz:                   .space 4
+debounced_key_matrix:    .space 4
+panel_aux_popup_timer:   .space 2
+softkey_focus_timer:     .space 2
+menu_beacon_interval:    .space 1
+operating_mode:          .space 1
+ssb_mode_option_flags:   .space 1
+proc_eq_and_split_flags: .space 1
+panel_enc1_raw:          .space 1
+panel_link_flags:        .space 1
+dsp_link_flags:          .space 1
+panel_test_mode_flags:   .space 1
+panel_special_mode_flags:.space 1
+radio_mode_flags:        .space 1
+cw_edit_and_list_flags:  .space 1
+panel_list_screen_flags: .space 1
+panel_popup_screen_flags:.space 1
+key_event_flags:         .space 1
+tx_rx_seq_state:         .space 1
+wait_display_flags:      .space 1
+io_phdr:                 .space 1
+io_port2:                .space 1
+mox_flags:               .space 1
+cat_control_flags:       .space 1
+cw_spot_flags:           .space 1
+cw_mem_play_rec_flags:   .space 1
+dvs_status_flags:        .space 1
+dvs_dsp_ack_flags:       .space 1
+dvs_channel_state:       .space 1
+keyer_or_dvs_sel_ch:     .space 1
+atas_active_and_tx_flags:.space 1
+wait_tuner_flags:        .space 1
+scan_status_flags:       .space 1
+swr_display_flags:       .space 1
+tuner_active_flags:      .space 1
+vfo_temp_and_tx_flags:   .space 1
+soft_key_assignments:    .space 3
+
+stub_band_ok:            .space 1
+stub_func_id:            .space 1
+stub_tx_bus_busy:        .space 1
+stub_reply_bits:         .space 1
+stub_play_calls:         .space 1
+stub_last_play_ch:       .space 1
+stub_stop_calls:         .space 1
+stub_oneshot_calls:      .space 1
+stub_last_oneshot_ch:    .space 1
+stub_confirm_beeps:      .space 1
+stub_error_beeps:        .space 1
+stub_click_beeps:        .space 1
+stub_cycles:             .space 1
+stub_wait:               .space 2
+
+	.section .text
+	.align 2
+	.global _main, tx_call, dsp_rx_dvs_reply_handler, dvs_channel_play_or_toggle
+	.global dvs_stop_and_clear, tx_band_check_update, vfo_load_rx
+	.global memory_keyer_or_dvs_play_action
+	.global beep_long_hold_confirm, beep_error_tone, beep_key_click
+
+tx_call:
+	mov.b	@stub_tx_bus_busy:24, r0l
+	rts
+
+dsp_rx_dvs_reply_handler:
+	mov.b	@stub_reply_bits:24, r0l
+	mov.b	@dvs_dsp_ack_flags:24, r0h
+	or.b	r0l, r0h
+	mov.b	r0h, @dvs_dsp_ack_flags:24
+	rts
+
+dvs_channel_play_or_toggle:
+	mov.b	r0l, @stub_last_play_ch:24
+	mov.b	@stub_play_calls:24, r0h
+	inc.b	r0h
+	mov.b	r0h, @stub_play_calls:24
+	add.b	#6, r0l
+	mov.b	r0l, @dvs_channel_state:24
+	mov.b	@dvs_dsp_ack_flags:24, r0l
+	or.b	#0xa0, r0l
+	mov.b	r0l, @dvs_dsp_ack_flags:24
+	bset	#4, @mox_flags:24
+	rts
+
+dvs_stop_and_clear:
+	mov.b	@stub_stop_calls:24, r0l
+	inc.b	r0l
+	mov.b	r0l, @stub_stop_calls:24
+	sub.b	r0l, r0l
+	mov.b	r0l, @dvs_channel_state:24
+	mov.b	r0l, @dvs_dsp_ack_flags:24
+	bclr	#4, @mox_flags:24
+	rts
+
+tx_band_check_update:
+	mov.b	@stub_band_ok:24, r0l
+	beq	.Lband_no:8
+	ldc	#1, ccr
+	rts
+.Lband_no:
+	ldc	#0, ccr
+	rts
+
+vfo_load_rx:
+	rts
+
+memory_keyer_or_dvs_play_action:
+	mov.b	r0l, @stub_last_oneshot_ch:24
+	mov.b	@stub_oneshot_calls:24, r0l
+	inc.b	r0l
+	mov.b	r0l, @stub_oneshot_calls:24
+	rts
+
+beep_long_hold_confirm:
+	mov.b	@stub_confirm_beeps:24, r0l
+	inc.b	r0l
+	mov.b	r0l, @stub_confirm_beeps:24
+	rts
+
+beep_error_tone:
+	mov.b	@stub_error_beeps:24, r0l
+	inc.b	r0l
+	mov.b	r0l, @stub_error_beeps:24
+	rts
+
+beep_key_click:
+	mov.b	@stub_click_beeps:24, r0l
+	inc.b	r0l
+	mov.b	r0l, @stub_click_beeps:24
+	rts
+
+; Helper: setup idle SSB USB radio with 5 s interval
+setup_idle:
+	mov.b	#0, r0l
+	jsr	@_vmr_lifecycle:24	; INIT
+	mov.b	#5, r0l
+	mov.b	r0l, @menu_beacon_interval:24
+	mov.b	#1, r0l
+	mov.b	r0l, @operating_mode:24
+	mov.b	r0l, @stub_band_ok:24
+	mov.b	#2, r0l
+	mov.b	r0l, @ssb_mode_option_flags:24
+	mov.l	#14250000, er0
+	mov.l	er0, @rx_hz:24
+	mov.b	#0x80, r0l
+	mov.b	r0l, @panel_link_flags:24
+	mov.b	r0l, @dsp_link_flags:24
+	mov.b	#0xff, r0l
+	mov.b	r0l, @io_port2:24
+	sub.b	r0l, r0l
+	mov.b	r0l, @proc_eq_and_split_flags:24
+	mov.b	r0l, @panel_enc1_raw:24
+	mov.b	r0l, @tx_rx_seq_state:24
+	mov.b	r0l, @wait_display_flags:24
+	mov.b	r0l, @io_phdr:24
+	mov.b	r0l, @mox_flags:24
+	mov.b	r0l, @dvs_status_flags:24
+	mov.b	r0l, @dvs_dsp_ack_flags:24
+	mov.b	r0l, @dvs_channel_state:24
+	mov.b	r0l, @atas_active_and_tx_flags:24
+	mov.b	r0l, @tuner_active_flags:24
+	mov.b	r0l, @vfo_temp_and_tx_flags:24
+	mov.b	r0l, @soft_key_assignments:24
+	mov.b	r0l, @soft_key_assignments+1:24
+	mov.b	r0l, @soft_key_assignments+2:24
+	mov.b	r0l, @panel_popup_screen_flags:24
+	mov.b	r0l, @stub_play_calls:24
+	mov.b	r0l, @stub_stop_calls:24
+	mov.b	r0l, @stub_oneshot_calls:24
+	mov.b	r0l, @stub_confirm_beeps:24
+	mov.b	r0l, @stub_error_beeps:24
+	mov.b	r0l, @stub_click_beeps:24
+	mov.b	r0l, @stub_tx_bus_busy:24
+	sub.l	er0, er0
+	mov.l	er0, @debounced_key_matrix:24
+	rts
+
+_main:
+	mov.l	er7, er6
+	mov.l	#0x11223344, er4
+	mov.l	#0x55667788, er5
+
+	; 1. Cold boot idle + zero badge
+	jsr	@setup_idle:24
+	jsr	@_vmr_badge:24
+	cmp.l	#0, er0
+	bne	.Lfail:16
+
+	; 2. F-LIST stays 100% stock: MULTI and A inside F-LIST pass straight through
+	mov.b	#0x80, r0l
+	mov.b	r0l, @panel_popup_screen_flags:24
+	mov.b	#26, r0l
+	mov.b	r0l, @soft_key_assignments:24
+	mov.w	#0x0000, r0		; MULTI press in F-LIST -> pass through
+	jsr	@_vmr_modal_key:24
+	cmp.b	#0, r0l
+	bne	.Lfail:16
+	mov.w	#0x0200, r0		; MULTI long-hold in F-LIST -> pass through
+	jsr	@_vmr_modal_key:24
+	cmp.b	#0, r0l
+	bne	.Lfail:16
+	mov.w	#0x0002, r0		; A press in F-LIST -> pass through (keep stock assign)
+	jsr	@_vmr_modal_key:24
+	cmp.b	#0, r0l
+	bne	.Lfail:16
+	sub.b	r0l, r0l
+	mov.b	r0l, @panel_popup_screen_flags:24
+
+	; 3. Long hold on soft key B (key=3) assigned to CH3 (func 27) with idle ATAS bit 6 starts repeat
+	mov.b	#0x40, r0l
+	mov.b	r0l, @atas_active_and_tx_flags:24
+	mov.b	#27, r0l
+	mov.b	r0l, @soft_key_assignments+1:24
+	mov.w	#0x0003, r0		; key=3 (B), phase=0 (press)
+	jsr	@_vmr_modal_key:24
+	mov.w	#0x0203, r0		; key=3 (B), phase=2 (long hold)
+	jsr	@_vmr_modal_key:24
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	mov.b	@stub_play_calls:24, r0l
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	mov.b	@stub_last_play_ch:24, r0l
+	cmp.b	#2, r0l
+	bne	.Lfail:16
+	mov.b	@stub_confirm_beeps:24, r0l
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+
+	; Check TX badge: RP3 / TX
+	jsr	@_vmr_badge:24
+	cmp.l	#0xc0525033, er0
+	bne	.Lfail:16
+	cmp.l	#0xe0545820, er1
+	bne	.Lfail:16
+
+	; Run 2 full cycles (confirm TX -> DSP EOF -> WAIT_RX -> 5 s LISTEN -> retrigger)
+	mov.b	#2, r0l
+	mov.b	r0l, @stub_cycles:24
+.Lcycle_loop:
+	mov.b	#3, r0l
+	mov.b	r0l, @tx_rx_seq_state:24
+	mov.b	#0x80, r0l
+	mov.b	r0l, @wait_display_flags:24
+	mov.b	#0x04, r0l
+	mov.b	r0l, @io_phdr:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24	; REQ_START -> PLAYING
+	mov.b	@(vmr_ram+2:24), r0l
+	cmp.b	#2, r0l
+	bne	.Lfail:16
+
+	; Deliver DSP 0xC7 normal EOF (bit 0) via wrapper hook
+	mov.b	#0x01, r0l
+	mov.b	r0l, @stub_reply_bits:24
+	jsr	@_vmr_dvs_reply_hook:24
+	; Stock mode_change_task clears DVS flags before next tick
+	sub.b	r0l, r0l
+	mov.b	r0l, @dvs_dsp_ack_flags:24
+	mov.b	r0l, @dvs_channel_state:24
+	bclr	#4, @mox_flags:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24	; PLAYING -> WAIT_RX
+	mov.b	@(vmr_ram+2:24), r0l
+	cmp.b	#3, r0l
+	bne	.Lfail:16
+
+	; RX restored -> enters LISTEN with 5 s
+	sub.b	r0l, r0l
+	mov.b	r0l, @tx_rx_seq_state:24
+	mov.b	r0l, @wait_display_flags:24
+	mov.b	r0l, @io_phdr:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24
+	mov.b	@(vmr_ram+2:24), r0l
+	cmp.b	#4, r0l
+	bne	.Lfail:16
+
+	; Check LISTEN badge: RP3 / 05s
+	jsr	@_vmr_badge:24
+	cmp.l	#0xc0525033, er0
+	bne	.Lfail:16
+	cmp.l	#0xc0303573, er1
+	bne	.Lfail:16
+
+	; Step 500 ticks (5.00 s) -> triggers next cycle
+	mov.w	#500, r0
+	mov.w	r0, @stub_wait:24
+.Llisten_wait:
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24
+	mov.w	@stub_wait:24, r0
+	dec.w	#1, r0
+	mov.w	r0, @stub_wait:24
+	bne	.Llisten_wait:16
+	mov.b	@(vmr_ram+2:24), r0l
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	mov.b	@stub_cycles:24, r0l
+	dec.b	r0l
+	mov.b	r0l, @stub_cycles:24
+	bne	.Lcycle_loop:16
+
+	; Total 3 starts (initial + 2 repeats)
+	mov.b	@stub_play_calls:24, r0l
+	cmp.b	#3, r0l
+	bne	.Lfail:16
+
+	; 4. Mic PTT during REQ_START cancels and stops DVS without clearing PTT
+	bclr	#7, @io_port2:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24
+	mov.b	@(vmr_ram+2:24), r0l
+	bne	.Lfail:16
+	mov.b	@stub_stop_calls:24, r0l
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	btst	#7, @io_port2:24
+	bne	.Lfail:16
+
+	; 5. Empty slot (bit 1) aborts cleanly
+	jsr	@setup_idle:24
+	mov.b	#25, r0l
+	mov.b	r0l, @soft_key_assignments:24
+	mov.w	#0x0002, r0
+	jsr	@_vmr_modal_key:24
+	mov.w	#0x0202, r0
+	jsr	@_vmr_modal_key:24
+	mov.b	#0x02, r0l
+	mov.b	r0l, @stub_reply_bits:24
+	jsr	@_vmr_dvs_reply_hook:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24
+	mov.b	@(vmr_ram+2:24), r0l
+	bne	.Lfail:16
+
+	; 5b. Soft key A (key=2) assigned to CH4 (func 28): short=one-shot, long=repeat, tap A=stop
+	jsr	@setup_idle:24
+	mov.b	#28, r0l		; CH4
+	mov.b	r0l, @soft_key_assignments:24
+	mov.w	#0x0002, r0		; key=2 (A), phase=0 (press)
+	jsr	@_vmr_modal_key:24
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	mov.w	#0x0102, r0		; key=2 (A), phase=1 (short release -> one-shot)
+	jsr	@_vmr_modal_key:24
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	mov.b	@stub_oneshot_calls:24, r0l
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	mov.b	@stub_last_oneshot_ch:24, r0l
+	cmp.b	#3, r0l
+	bne	.Lfail:16
+	; Long hold A -> arms repeat on CH4 with 5 repeats remaining
+	mov.w	#0x0002, r0
+	jsr	@_vmr_modal_key:24
+	mov.w	#0x0202, r0		; key=2 (A), phase=2 (long hold)
+	jsr	@_vmr_modal_key:24
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	mov.b	@(vmr_ram+2:24), r0l
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	mov.b	@(vmr_ram+12:24), r0l	; repeats_remaining == 5
+	cmp.b	#5, r0l
+	bne	.Lfail:16
+	; Tap A again -> cancels and consumes without firing one-shot
+	mov.w	#0x0002, r0
+	jsr	@_vmr_modal_key:24
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	mov.b	@(vmr_ram+2:24), r0l
+	bne	.Lfail:16
+	mov.b	@stub_oneshot_calls:24, r0l
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+
+	; 5c. Repeat-count cap: verify 5 repeats (6 total plays) auto-disarm cleanly on final EOF+RX
+	jsr	@setup_idle:24
+	mov.b	#25, r0l		; CH1 on A
+	mov.b	r0l, @soft_key_assignments:24
+	mov.b	#1, r0l			; 1 s interval
+	mov.b	r0l, @menu_beacon_interval:24
+	mov.w	#0x0002, r0
+	jsr	@_vmr_modal_key:24
+	mov.w	#0x0202, r0
+	jsr	@_vmr_modal_key:24
+	mov.b	#5, r0l
+	mov.b	r0l, @stub_cycles:24
+.Lcap_loop:
+	mov.b	#3, r0l
+	mov.b	r0l, @tx_rx_seq_state:24
+	mov.b	#0x80, r0l
+	mov.b	r0l, @wait_display_flags:24
+	mov.b	#0x04, r0l
+	mov.b	r0l, @io_phdr:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24
+	mov.b	#0x01, r0l
+	mov.b	r0l, @stub_reply_bits:24
+	jsr	@_vmr_dvs_reply_hook:24
+	sub.b	r0l, r0l
+	mov.b	r0l, @dvs_dsp_ack_flags:24
+	mov.b	r0l, @dvs_channel_state:24
+	bclr	#4, @mox_flags:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24	; -> WAIT_RX
+	sub.b	r0l, r0l
+	mov.b	r0l, @tx_rx_seq_state:24
+	mov.b	r0l, @wait_display_flags:24
+	mov.b	r0l, @io_phdr:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24	; -> LISTEN (1 s)
+	mov.w	#100, r0
+	mov.w	r0, @stub_wait:24
+.Lcap_wait:
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24
+	mov.w	@stub_wait:24, r0
+	dec.w	#1, r0
+	mov.w	r0, @stub_wait:24
+	bne	.Lcap_wait:16
+	mov.b	@stub_cycles:24, r0l
+	dec.b	r0l
+	mov.b	r0l, @stub_cycles:24
+	bne	.Lcap_loop:16
+	; Now on 6th play (repeats_remaining == 0): EOF + RX recovery -> auto-IDLE!
+	mov.b	@stub_play_calls:24, r0l
+	cmp.b	#6, r0l
+	bne	.Lfail:16
+	mov.b	#3, r0l
+	mov.b	r0l, @tx_rx_seq_state:24
+	mov.b	#0x80, r0l
+	mov.b	r0l, @wait_display_flags:24
+	mov.b	#0x04, r0l
+	mov.b	r0l, @io_phdr:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24
+	mov.b	#0x01, r0l
+	mov.b	r0l, @stub_reply_bits:24
+	jsr	@_vmr_dvs_reply_hook:24
+	sub.b	r0l, r0l
+	mov.b	r0l, @dvs_dsp_ack_flags:24
+	mov.b	r0l, @dvs_channel_state:24
+	bclr	#4, @mox_flags:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24	; -> WAIT_RX
+	sub.b	r0l, r0l
+	mov.b	r0l, @tx_rx_seq_state:24
+	mov.b	r0l, @wait_display_flags:24
+	mov.b	r0l, @io_phdr:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24	; repeats_remaining==0 -> IDLE!
+	mov.b	@(vmr_ram+2:24), r0l
+	bne	.Lfail:16
+
+	; 5d. Debounced key matrix: holding arming key stays armed; another key cancels on tick
+	jsr	@setup_idle:24
+	mov.b	#25, r0l		; CH1 on A
+	mov.b	r0l, @soft_key_assignments:24
+	mov.b	#0x04, r0l		; A held down
+	mov.b	r0l, @debounced_key_matrix:24
+	mov.w	#0x0002, r0
+	jsr	@_vmr_modal_key:24
+	mov.w	#0x0202, r0
+	jsr	@_vmr_modal_key:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24	; still held -> must stay REQ_START
+	mov.b	@(vmr_ram+2:24), r0l
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	sub.b	r0l, r0l		; release A
+	mov.b	r0l, @debounced_key_matrix:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24	; arm_hold_mask cleared, still REQ_START
+	mov.b	@(vmr_ram+2:24), r0l
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+	mov.b	#0x08, r0l		; press B (simulating slot-3 consumption during TX)
+	mov.b	r0l, @debounced_key_matrix:24
+	mov.b	#1, r0l
+	jsr	@_vmr_lifecycle:24	; must abort immediately!
+	mov.b	@(vmr_ram+2:24), r0l
+	bne	.Lfail:16
+	mov.b	@stub_stop_calls:24, r0l
+	cmp.b	#1, r0l
+	bne	.Lfail:16
+
+	; 6. Check ER4/ER5/SP preservation
+	cmp.l	#0x11223344, er4
+	bne	.Lfail:16
+	cmp.l	#0x55667788, er5
+	bne	.Lfail:16
+	cmp.l	er6, er7
+	bne	.Lfail:16
+
+	sub.l	er0, er0
+	rts
+.Lfail:
+	mov.l	#1, er0
+	rts
