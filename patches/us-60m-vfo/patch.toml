@@ -1,0 +1,68 @@
+name = "FT-891 US 60 m VFO Operation"
+version = "0.1.0"
+note = "Simplex VFO TX on unmodified US FT-891 units across the 2026 US 60 m contiguous sub-band (5351.5-5366.5 kHz) and four discrete 100 W channels in CW, USB, and DATA-U, with non-destructive runtime and CAT-reported 9 W clamping inside 5351.5-5366.5 kHz (including M-503/M-508) and Badge Bus status. Simulator tested only."
+requires = ["badge-bus"]
+
+[testing]
+status = "cpu"
+note = "Simulator-verified in dual-MCU RadioSim (RF gate shadow, CAT PC/AI1, Badge Bus, stacking with tx-bus); requires dummy-load bench qualification before on-air use."
+
+[allocations]
+main_ram = []
+fram = []
+
+[target.main]
+release = "01-10"
+
+[[target.main.place]]
+address = 0x4f000
+sources = ["entry.s"]
+over = "erased"
+size = 556
+
+# tx_freq_check_band_inhibit: jsr vfo_check_tx_freq_allowed (0x026C1A)
+[[target.main.hook]]
+address = 0x026ba0
+insn = "jsr"
+symbol = "_us60m_check_tx"
+
+# vfo_step_freq_up_one / vfo_step_freq_down_one: jsr vfo_check_tx_freq_allowed (0x026C1A)
+[[target.main.hook]]
+address = 0x027594
+insn = "jsr"
+symbol = "_us60m_check_tx"
+
+# tx_power_get_effective: jsr tx_power_clamp_passthrough (0x02BBD8)
+[[target.main.hook]]
+address = 0x02bbec
+insn = "jsr"
+symbol = "_us60m_power_cap"
+
+# Badge Bus slot 3 (0x4D000 + 3 * 4)
+[[target.main.ptr]]
+address = 0x4d00c
+symbol = "_us60m_badge"
+over = "erased"
+
+[target.main.symbols]
+vfo_check_tx_freq_allowed = 0x026c1a
+tx_power_clamp_passthrough = 0x02bbd8
+jumper_config_lo = 0xff200b
+region_band_config_flags = 0xff200c
+band_step_flags = 0xff2014
+vfo_temp_and_tx_flags = 0xff201a
+radio_mode_flags = 0xff2023
+panel_test_mode_flags = 0xff2033
+operating_mode = 0xff2070
+active_vfo_freq_hz = 0xff20ba
+vfo_a_mode = 0xff20ca
+vfo_a_clarifier_flags = 0xff20cc
+vfo_a_freq_hz = 0xff2114
+vfo_b_mode = 0xff2124
+vfo_b_freq_hz = 0xff216e
+synth_tx_effective_hz = 0xff23a6
+vfo_direct_freq_hz_buf = 0xff8a30
+vfo_memory_mode_flags = 0xff8cd0
+proc_eq_and_split_flags = 0xff8cd3
+menu_clar_select = 0xff8d80
+active_mem_ch = 0xff8e37
