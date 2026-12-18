@@ -179,12 +179,13 @@ SHARED_MAIN_SYMBOLS = {
 }
 
 
-# Menu Favorites reads these fields only after matching the optional
+# Menu Favorites accesses these fields only after matching the optional
 # community modekeys implementation. They remain upstream allocations.
 MODEKEYS_INPUTS = {
     "modekeys_class": (0xFF8F08, 1),
     "modekeys_magic": (0xFF8F0A, 2),
     "modekeys_current": (0xFF8F0D, 1),
+    "modekeys_shadow": (0xFF8F10, 3),
 }
 
 

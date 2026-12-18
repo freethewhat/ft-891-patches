@@ -41,11 +41,12 @@ page_mode_owner: .space 4
 page_owner: .space 4
 fk_pages_marker: .space 4
 hybrid_stable_flag: .space 1
-	.global modekeys_cave, modekeys_magic, modekeys_class, modekeys_current, operating_mode
-modekeys_cave: .space 320
+	.global modekeys_cave, modekeys_magic, modekeys_class, modekeys_current, modekeys_shadow, operating_mode
+modekeys_cave: .space 436
 modekeys_magic: .space 2
 modekeys_class: .space 1
 modekeys_current: .space 1
+modekeys_shadow: .space 3
 operating_mode: .space 1
 mode_saves: .space 1
 mode_fault: .space 1
@@ -604,6 +605,9 @@ test_fk:
 	mov.l er0, @soft_key_assignments:24
 	no_layout
 	; Synthetic CRC fixture, not executable code. RadioSim runs the owner.
+	; Leave byte +320 erased (0xFF) as in flash for modekeys 1.0.
+	mov.b #0xff, r0l
+	mov.b r0l, @modekeys_cave+320:24
 	mov.l #0x008035c1, er0
 	mov.l er0, @modekeys_cave+316:24
 	bset #0, @modekeys_cave+121:24
@@ -676,6 +680,36 @@ test_fk:
 	bne .Lfk_bad:16
 	mov.b @keys_saves:24, r0l
 	cmp.b #4, r0l
+	bne .Lfk_bad:16
+	; Verify modekeys 1.0 did not touch modekeys_shadow.
+	mov.b @modekeys_shadow+1:24, r0l
+	bne .Lfk_bad:16
+	; Synthetic CRC fixture for modekeys 1.1 (436 B, CRC-32 0xAA4A49AD).
+	sub.l er0, er0
+	mov.l er0, @modekeys_cave+316:24
+	mov.b #0x01, r0l
+	mov.b r0l, @modekeys_cave+320:24
+	mov.l #0x35cd5052, er0
+	mov.l er0, @modekeys_cave+432:24
+	bset #0, @modekeys_cave+400:24
+	no_layout
+	bclr #0, @modekeys_cave+400:24
+	mov.l #0x090d0803, er0
+	mov.l er0, @soft_key_assignments:24
+	mov.l #0x090d0809, er0
+	mov.l er0, @mode_fram+2:24
+	mov.b #9, r0l
+	mov.b r0l, @modekeys_shadow:24
+	mov.b #13, r0l
+	mov.b r0l, @modekeys_shadow+1:24
+	mov.b #8, r0l
+	mov.b r0l, @modekeys_shadow+2:24
+	run_cases fk_mode_changed
+	mov.l @soft_key_assignments:24, er0
+	cmp.l #0x090a0803, er0
+	bne .Lfk_bad:16
+	mov.b @modekeys_shadow+1:24, r0l
+	cmp.b #10, r0l
 	bne .Lfk_bad:16
 	mov.l #0x5e000000+mode_task, er0
 	mov.l er0, @mode_task_call:24

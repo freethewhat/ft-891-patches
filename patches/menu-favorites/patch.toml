@@ -1,6 +1,6 @@
 name = "FT-891 Customizable Menu & F-LIST Favorites ([F]+[A]/[B]/[C])"
-version = "1.9.1"
-note = "Adds 3 on-radio customizable shortcuts ([F]+[A], [F]+[B], [F]+[C]) that can each hold either any numbered menu item (01-01..18-03) or a non-momentary F-LIST function (excluding MOX, TXW and manual ATAS directions), backed by 4 bytes of external FRAM (0x5800..0x5803) and 10 bytes of MAIN scratch RAM. On RX, edit 04-01 KEYER TYPE, global 11-07 SSB BFO, or any of the six HF and 50 MHz power settings (16-01 through 16-06) in a live overlay. Turning MULTI saves each change to that specific setting. CAT FK v1 reads and replaces these shortcuts and, on unpaged global layouts only, the plain A/B/C functions on idle RX without invoking them. With Soft-key pages 2.0 (hybrid per-mode Page 1 + universal Page 2), exposes MODEKEYS (SSBA..FMC) and PAGES (P2A..P2C) with full F-LIST, Menu, and MODS shortcut support across all 15 slots. With legacy Soft-key pages 1.x or compatible community modekeys 1.0, preserves the prior PAGES or MODEKEYS layout. With Shift MULTI 0.4, configure the shifted binding independently of the key layout."
+version = "1.9.2"
+note = "Adds 3 on-radio customizable shortcuts ([F]+[A], [F]+[B], [F]+[C]) that can each hold either any numbered menu item (01-01..18-03) or a non-momentary F-LIST function (excluding MOX, TXW and manual ATAS directions), backed by 4 bytes of external FRAM (0x5800..0x5803) and 10 bytes of MAIN scratch RAM. On RX, edit 04-01 KEYER TYPE, global 11-07 SSB BFO, or any of the six HF and 50 MHz power settings (16-01 through 16-06) in a live overlay. Turning MULTI saves each change to that specific setting. CAT FK v1 reads and replaces these shortcuts and, on unpaged global layouts only, the plain A/B/C functions on idle RX without invoking them. With Soft-key pages 2.0 (hybrid per-mode Page 1 + universal Page 2), exposes MODEKEYS (SSBA..FMC) and PAGES (P2A..P2C) with full F-LIST, Menu, and MODS shortcut support across all 15 slots. With legacy Soft-key pages 1.x or compatible community modekeys 1.0/1.1, preserves the prior PAGES or MODEKEYS layout. With Shift MULTI 0.4, configure the shifted binding independently of the key layout."
 requires = ["key-bus", "display-bus"]
 
 [testing]
@@ -66,7 +66,7 @@ size = 8
 address = 0x46500
 sources = ["fk-modekeys.s"]
 over = "erased"
-size = 720
+size = 756
 
 [[target.main.place]]
 address = 0x46800
@@ -205,6 +205,7 @@ modekeys_cave = 0x02f600
 modekeys_class = 0xff8f08
 modekeys_magic = 0xff8f0a
 modekeys_current = 0xff8f0d
+modekeys_shadow = 0xff8f10
 operating_mode = 0xff2070
 mode_task_call = 0x0015ee
 mode_task = 0x02935a

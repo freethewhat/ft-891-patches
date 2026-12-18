@@ -9,7 +9,7 @@ Adds **three on-radio programmable shortcut slots** on **`[F]` + `[A]`**, **`[F]
 > **1.8 configures [Shift MULTI 0.4](../shift-multi/README.md#configure-over-cat) on any key layout.** Simulator only.
 > **1.7 adds [MODS and tool configuration](../softkey-pages/README.md#assign-mods-and-tools-over-cat) on both pages with Soft-key pages 1.3.** Simulator only.
 > **1.5 adds [per-mode key configuration](#changing-a-per-mode-key-over-cat) for community modekeys 1.0.** Simulator only.
-> **1.9 connects the shared FK handler to hybrid [Soft-key pages 2.0](../softkey-pages/README.md#configure-per-mode-p1-and-universal-p2-over-cat) (`MODEKEYS,FFF` + `PAGES,038`) as well as legacy 1.x (`PAGES,03F`) and community `modekeys 1.0`.** Simulator only.
+> **1.9 connects the shared FK handler to hybrid [Soft-key pages 2.0](../softkey-pages/README.md#configure-per-mode-p1-and-universal-p2-over-cat) (`MODEKEYS,FFF` + `PAGES,038`) as well as legacy 1.x (`PAGES,03F`) and community `modekeys 1.0/1.1`.** Simulator only.
 > **1.3 adds [plain A/B/C configuration](#changing-a-plain-key-over-cat) to the [FK interface](#changing-a-favorite-over-cat) introduced in 1.2.** Both are simulator-only.
 > No hardware qualification or website bundle is implied.
 >
@@ -142,7 +142,7 @@ after returning to idle receive.
 
 ### Changing a per-mode key over CAT
 
-With [community modekeys 1.0](https://github.com/rwjblue/891flash/tree/977e5398ef8e97736430d80d1122eb4036328c5a/patch-src/modekeys)
+With [community modekeys 1.0/1.1](https://github.com/rwjblue/891flash/tree/b482677d7adb525e6460cc3ddf7eb3600004e25b/patch-src/modekeys)
 **instead of pages**, configure any of four sets without switching modes.
 For example, while receiving SSB, replace Scope on **CW B** with WIDTH.
 Follow the same [idle RX and confirmation rules](#changing-a-favorite-over-cat).
@@ -223,7 +223,7 @@ persistent format, RAM allocation, key events or editor calls.
 second CAT hook or dispatcher. Discovery and direct requests both require
 an unused Key Bus F+CLAR slot (`0x40210`), an erased page API marker
 and the stock mode-task call at `0x15EE`. This excludes [Soft-key pages](../softkey-pages/patch.toml)
-and [modekeys](https://github.com/rwjblue/891flash/tree/977e5398ef8e97736430d80d1122eb4036328c5a/patch-src/modekeys)
+and [modekeys](https://github.com/rwjblue/891flash/tree/b482677d7adb525e6460cc3ddf7eb3600004e25b/patch-src/modekeys)
 regardless of the active bank or stale FRAM from a different build.
 
 [Stock F-LIST](https://github.com/rwjblue/ft-891-firmware-study/blob/79f901ae7c87b73ec0769c35ed4bae41cf5d0cc8/docs/studies/key-softkey.md)
@@ -241,8 +241,8 @@ restores the old live ID, not necessarily the stored value.
 owner as slots `0..11` (enabling Menu items and `FKA1` dynamic choices), while
 `PAGES` exposes only `P2A`..`P2C` as slots `12..14` and `fk_hybrid_stable`
 (`0x46204`) returns `BUSY` during a pending mode transition. Without `FKH1`, it
-falls back to checking community modekeys 1.0: the exact task call at `0x15EE`,
-CRC-32 `02A07C5D` of the entire 320-byte cave at `0x2F600`, and absence of the
+falls back to checking community modekeys 1.0/1.1: the exact task call at `0x15EE`,
+CRC-32 `02A07C5D` (320-byte v1.0) or `AA4A49AD` (436-byte v1.1) at `0x2F600`, and absence of the
 F+CLAR and FKP1 owners. This identifies the pinned layout, not a security
 signature. A different redirect gets no plain-key resource. Discovery and
 per-mode operations return `BUSY` until the owner's RAM signature and loaded
@@ -279,7 +279,7 @@ returns `N` and `W` returns `VALUE` for dynamic proposals on valid destinations.
 | MAIN scratch RAM | `0xFF9000`–`0xFF9005`, `0xFF9060`–`0xFF9063` (10 B) | Cache magic, FRAM mirror, live focus and countdown. |
 | External SPI FRAM | `0x5800`–`0x5803` (4 B) | Magic `'F'` + 3 slot bytes. |
 
-Checked against the [upstream ledgers](https://github.com/rwjblue/891flash/tree/977e5398ef8e97736430d80d1122eb4036328c5a/docs),
+Checked against the [upstream ledgers](https://github.com/rwjblue/891flash/tree/b482677d7adb525e6460cc3ddf7eb3600004e25b/docs),
 local manifests and a stock MAIN image. The FK regions leave room for
 Soft-key pages 2.0 (`fk-pages.s` at `0x45000`, `SKA2` at `0x45DFC`, `FKH1` at
 `0x461F4`–`0x46207`, and `FKA1` at `0x46BF4`–`0x46D9B`). No new RAM, FRAM or hooks.

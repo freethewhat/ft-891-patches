@@ -1,5 +1,5 @@
-; 891flash modekeys 1.0. No page service, new hook, shadow cache or stock
-; word save. The owner swaps triples on class changes, not every panel edit.
+; 891flash modekeys 1.0 (320 B) and 1.1 (436 B, shadow RAM 0xFF8F10..12).
+; No page service, new hook, or stock word save.
 	.h8300sx
 	.text
 	.align 2
@@ -83,8 +83,9 @@ fk_modekeys_layout:
 	mov.l @fk_pages_marker:24, er0
 	cmp.l #0xffffffff, er0
 	bne .Labsent
-	; CRC-32/ISO-HDLC of all 320 installed bytes, including both jumps.
-	; ER0 already holds the initial ffffffff from the erased marker.
+	; CRC-32/ISO-HDLC of the installed cave: 320 B for modekeys 1.0
+	; (~0x02A07C5D = 0xFD5F83A2), or continue through 436 B for
+	; modekeys 1.1 (~0xAA4A49AD = 0x55B5B652). ER0 starts at ffffffff.
 	mov.l #modekeys_cave, er3
 .Lbyte:
 	mov.b @er3+, r1l
@@ -99,9 +100,15 @@ fk_modekeys_layout:
 	bne .Lbit
 	cmp.l #modekeys_cave+320, er3
 	blo .Lbyte
-	not.l er0
-	cmp.l #0x02a07c5d, er0
+	bne .Lchk11
+	cmp.l #0xfd5f83a2, er0
+	beq .Lcrc_ok
+.Lchk11:
+	cmp.l #modekeys_cave+436, er3
+	blo .Lbyte
+	cmp.l #0x55b5b652, er0
 	bne .Labsent
+.Lcrc_ok:
 	bsr .Lactive:16
 	bne .Ltransition
 	cmp.b #0xcf, r4h
@@ -227,6 +234,14 @@ fk_modekeys_binding:
 	mov.l #soft_key_assignments, er1
 	bsr .Lletter
 	bhi .Lfailed
+	mov.b r4h, @er1
+	; On verified modekeys 1.1 (cave byte +320 != 0xFF), keep its shadow
+	; byte in sync so _modekeys does not issue a redundant 3-byte FRAM write.
+	mov.b @modekeys_cave+320:24, r0l
+	cmp.b #0xff, r0l
+	beq .Llive_read
+	mov.l #modekeys_shadow, er1
+	bsr .Lletter
 	mov.b r4h, @er1
 .Llive_read:
 	mov.l #soft_key_assignments, er1

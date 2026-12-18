@@ -170,7 +170,7 @@ patch = "FT-891 IF-SHIFT/WIDTH preserve"
 
 [[main_cave]]
 start = 0x2F600
-end = 0x2F740
+end = 0x2F7B4
 patch = "FT-891 Per-Mode Soft Keys"
 
 [[main_cave]]
@@ -272,6 +272,11 @@ patch = "FT-891 Per-Mode Soft Keys"
 [[main_ram]]
 start = 0xFF8F0A
 end = 0xFF8F0E
+patch = "FT-891 Per-Mode Soft Keys"
+
+[[main_ram]]
+start = 0xFF8F10
+end = 0xFF8F13
 patch = "FT-891 Per-Mode Soft Keys"
 
 [[main_ram]]
