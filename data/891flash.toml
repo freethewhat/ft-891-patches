@@ -2,7 +2,7 @@
 # Single source of truth for upstream patch digests across ft-891-patches (RadioSim
 # acceptance, bench-kit, changelog validation) and ft-891-firmware-study (site/web/catalog.js).
 repo = "rwjblue/891flash"
-revision = "b482677d7adb525e6460cc3ddf7eb3600004e25b"
+revision = "e0cc5c8e1636eb0aa4453fdbc99e3900e5b0dc6e"
 
 # Ordered list of upstream patches included in the Stage 2D Recommended Pack (stack order).
 recommended = [
@@ -45,5 +45,5 @@ sha256 = "5e6d9d05387e912052522401e7650a08fc1a7ab97d21f1b409bc7a21c2739038"
 
 [patches.scope]
 file = "ft891_scope.patch.json"
-version = "1.1"
-sha256 = "d3cf30e08302a36b897b13a05209b2b19b15077a1ac0302317909ff47fcec816"
+version = "1.2"
+sha256 = "e7e349ca2c31bcf911fa98c873068c64407b298a3e7d7ac35f7329d4005289d3"

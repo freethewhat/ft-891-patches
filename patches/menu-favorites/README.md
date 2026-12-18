@@ -142,7 +142,7 @@ after returning to idle receive.
 
 ### Changing a per-mode key over CAT
 
-With [community modekeys 1.0/1.1](https://github.com/rwjblue/891flash/tree/b482677d7adb525e6460cc3ddf7eb3600004e25b/patch-src/modekeys)
+With [community modekeys 1.0/1.1](https://github.com/rwjblue/891flash/tree/e0cc5c8e1636eb0aa4453fdbc99e3900e5b0dc6e/patch-src/modekeys)
 **instead of pages**, configure any of four sets without switching modes.
 For example, while receiving SSB, replace Scope on **CW B** with WIDTH.
 Follow the same [idle RX and confirmation rules](#changing-a-favorite-over-cat).
@@ -223,7 +223,7 @@ persistent format, RAM allocation, key events or editor calls.
 second CAT hook or dispatcher. Discovery and direct requests both require
 an unused Key Bus F+CLAR slot (`0x40210`), an erased page API marker
 and the stock mode-task call at `0x15EE`. This excludes [Soft-key pages](../softkey-pages/patch.toml)
-and [modekeys](https://github.com/rwjblue/891flash/tree/b482677d7adb525e6460cc3ddf7eb3600004e25b/patch-src/modekeys)
+and [modekeys](https://github.com/rwjblue/891flash/tree/e0cc5c8e1636eb0aa4453fdbc99e3900e5b0dc6e/patch-src/modekeys)
 regardless of the active bank or stale FRAM from a different build.
 
 [Stock F-LIST](https://github.com/rwjblue/ft-891-firmware-study/blob/79f901ae7c87b73ec0769c35ed4bae41cf5d0cc8/docs/studies/key-softkey.md)
@@ -279,7 +279,7 @@ returns `N` and `W` returns `VALUE` for dynamic proposals on valid destinations.
 | MAIN scratch RAM | `0xFF9000`–`0xFF9005`, `0xFF9060`–`0xFF9063` (10 B) | Cache magic, FRAM mirror, live focus and countdown. |
 | External SPI FRAM | `0x5800`–`0x5803` (4 B) | Magic `'F'` + 3 slot bytes. |
 
-Checked against the [upstream ledgers](https://github.com/rwjblue/891flash/tree/b482677d7adb525e6460cc3ddf7eb3600004e25b/docs),
+Checked against the [upstream ledgers](https://github.com/rwjblue/891flash/tree/e0cc5c8e1636eb0aa4453fdbc99e3900e5b0dc6e/docs),
 local manifests and a stock MAIN image. The FK regions leave room for
 Soft-key pages 2.0 (`fk-pages.s` at `0x45000`, `SKA2` at `0x45DFC`, `FKH1` at
 `0x461F4`–`0x46207`, and `FKA1` at `0x46BF4`–`0x46D9B`). No new RAM, FRAM or hooks.
