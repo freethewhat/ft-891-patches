@@ -275,7 +275,7 @@ returns `N` and `W` returns `VALUE` for dynamic proposals on valid destinations.
 | --- | --- | --- |
 | `key-bus` pointer slots | `press`/`short_release`/`long_hold`/`multi_press`/`f_chord` keys `2` (`[A]`), `3` (`[B]`), `5` (`[C]`) + `f_preview[0]` and `modal_key[2]` — 17 × 4 B | No CLAR or MULTI table slots. |
 | MAIN hooks | `0x00B940`, `0x02A940`, `0x019444` | Encoder route, tick and FK handler pointer. Display Bus slot 0 (`0x44300`) supplies the live toast. |
-| MAIN flash cave | `0x40600`–`0x40B77`, `0x40C00`–`0x40E4C`, `0x43FFC`–`0x4426B`, `0x44400`–`0x44A04`, `0x46000`–`0x46007`, `0x46500`–`0x467CF`, `0x46800`–`0x46955` (5224 B total) | FK uses 1541 + 8 + 589 + 720 + 342 B (3200 B). |
+| MAIN flash cave | `0x40600`–`0x40B77`, `0x40C00`–`0x40E4C`, `0x43FFC`–`0x442F3`, `0x44400`–`0x44A04`, `0x46000`–`0x46007`, `0x46500`–`0x467CF`, `0x46800`–`0x46955` (5360 B total) | FK uses 1541 + 8 + 589 + 720 + 342 B (3200 B). |
 | MAIN scratch RAM | `0xFF9000`–`0xFF9005`, `0xFF9060`–`0xFF9063` (10 B) | Cache magic, FRAM mirror, live focus and countdown. |
 | External SPI FRAM | `0x5800`–`0x5803` (4 B) | Magic `'F'` + 3 slot bytes. |
 

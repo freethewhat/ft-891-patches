@@ -329,8 +329,82 @@ static void test_reject_hold_actions_and_honor_tx_and_aux_focus(void) {
     assert(s.softkey_temp_func_id == 10u && (s.cw_edit_and_list_flags & CW_TEMP_FUNC_BIT));
 }
 
+static void stock_clear_temp_and_arm(MenuFavState *s) {
+    s->cw_edit_and_list_flags =
+        (uint8_t)(s->cw_edit_and_list_flags & (uint8_t)~CW_TEMP_FUNC_BIT);
+    s->softkey_focus_timer = 200u;
+}
+
+static void stock_handoff_to_shift_multi(MenuFavState *s) {
+    s->softkey_temp_func_id = 0xfeu;
+    s->cw_edit_and_list_flags =
+        (uint8_t)(s->cw_edit_and_list_flags | CW_TEMP_FUNC_BIT);
+    s->softkey_focus_timer = 200u;
+}
+
+static void stock_clear_toast(MenuFavState *s) {
+    s->cw_edit_and_list_flags =
+        (uint8_t)(s->cw_edit_and_list_flags & (uint8_t)~CW_TEMP_FUNC_BIT);
+    s->softkey_focus_timer = 0u;
+}
+
+static void stock_open_popup(MenuFavState *s) {
+    s->cw_edit_and_list_flags =
+        (uint8_t)(s->cw_edit_and_list_flags & (uint8_t)~CW_TEMP_FUNC_BIT);
+    s->panel_popup_screen_flags = (uint8_t)(s->panel_popup_screen_flags | 0x08u);
+    s->softkey_focus_timer = 200u;
+}
+
+static void test_temp_focus_preserved_and_stale_cleared(void) {
+    /* Toast favorite (e.g. SPD=30): stock clears bit 1 on turn, wrapper restores it. */
+    MenuFavState s = make_normal_chord(KEY_MATRIX_F_PLUS_A);
+    s.softkey_temp_func_id = 30u;
+    s.cw_edit_and_list_flags = CW_TEMP_FUNC_BIT;
+    s.softkey_focus_timer = 200u;
+    fav_stock_turn_step(&s, stock_clear_temp_and_arm);
+    assert((s.cw_edit_and_list_flags & CW_TEMP_FUNC_BIT) != 0u);
+    assert(s.softkey_temp_func_id == 30u);
+    assert(s.softkey_focus_timer == 200u);
+
+    /* Handoff to shift-multi (sentinel 0xfe) is never overwritten. */
+    fav_stock_turn_step(&s, stock_handoff_to_shift_multi);
+    assert(s.softkey_temp_func_id == 0xfeu);
+    assert((s.cw_edit_and_list_flags & CW_TEMP_FUNC_BIT) != 0u);
+    /* Stale cleanup never touches shift-multi's 0xfe sentinel. */
+    s.softkey_focus_timer = 0u;
+    s.panel_popup_aux_timer = 0u;
+    fav_clear_stale_temp_focus(&s);
+    assert((s.cw_edit_and_list_flags & CW_TEMP_FUNC_BIT) != 0u);
+
+    /* If stock clears the toast timer or opens a popup, bit 1 stays clear. */
+    s.softkey_temp_func_id = 30u;
+    s.cw_edit_and_list_flags = CW_TEMP_FUNC_BIT;
+    s.softkey_focus_timer = 200u;
+    fav_stock_turn_step(&s, stock_clear_toast);
+    assert((s.cw_edit_and_list_flags & CW_TEMP_FUNC_BIT) == 0u);
+
+    s.softkey_temp_func_id = 30u;
+    s.cw_edit_and_list_flags = CW_TEMP_FUNC_BIT;
+    s.softkey_focus_timer = 200u;
+    s.panel_popup_screen_flags = 0u;
+    fav_stock_turn_step(&s, stock_open_popup);
+    assert((s.cw_edit_and_list_flags & CW_TEMP_FUNC_BIT) == 0u);
+
+    /* Orphaned DSP-bar dismissal (both timers 0, fid <= 42) clears bit 1. */
+    s.softkey_temp_func_id = 10u;
+    s.cw_edit_and_list_flags = CW_TEMP_FUNC_BIT;
+    s.softkey_focus_timer = 0u;
+    s.panel_popup_aux_timer = 200u;
+    fav_clear_stale_temp_focus(&s);
+    assert((s.cw_edit_and_list_flags & CW_TEMP_FUNC_BIT) != 0u);
+    s.panel_popup_aux_timer = 0u;
+    fav_clear_stale_temp_focus(&s);
+    assert((s.cw_edit_and_list_flags & CW_TEMP_FUNC_BIT) == 0u);
+}
+
 int main(void) {
     test_reject_hold_actions_and_honor_tx_and_aux_focus();
+    test_temp_focus_preserved_and_stale_cleared();
     test_first_boot_uses_ram_defaults_and_recalls_all_three();
     test_live_allowlist();
     test_corrupt_fram_reseeds_while_valid_mixed_fram_loads_cleanly();
@@ -338,6 +412,6 @@ int main(void) {
     test_flist_bind_and_recall_toggle_and_adjustable();
     test_clar_and_guards_always_pass_through();
     test_f_preview_renders_menu_mnemonics_and_flist_labels();
-    puts("menu-favorites host C tests: 8/8 passed");
+    puts("menu-favorites host C tests: 9/9 passed");
     return 0;
 }

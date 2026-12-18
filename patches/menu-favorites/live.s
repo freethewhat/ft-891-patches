@@ -116,6 +116,24 @@ live_close:
 	mov.l	er0, @live_focus:24
 	rts
 
+; Drop an orphaned F-LIST favorite temp-focus bit (0xff2024 bit 1) once
+; neither the stock toast nor aux DSP bar is open. Never touch shift-multi's
+; 0xfe sentinel (or any non-F-LIST ID > 0x2a). Clobbers r0.
+clear_stale_temp_focus:
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	btst	#1, r0l
+	beq	.Lcstf_done:8
+	mov.b	@softkey_temp_func_id:24, r0l
+	cmp.b	#0x2a, r0l
+	bhi	.Lcstf_done:8
+	mov.w	@softkey_focus_timer:24, r0
+	bne	.Lcstf_done:8
+	mov.w	@panel_popup_aux_timer:24, r0
+	bne	.Lcstf_done:8
+	bclr	#1, @cw_edit_and_list_flags:24
+.Lcstf_done:
+	rts
+
 ; Wrap the slow tick without borrowing or rearming the stock focus timer.
 _fav_live_tick:
 	mov.l	er0, @-er7
@@ -131,6 +149,7 @@ _fav_live_tick:
 .Lexpire:
 	jsr	@live_close:24
 .Ltick_done:
+	jsr	@clear_stale_temp_focus:24
 	mov.l	@er7+, er0
 	jmp	@softkey_focus_timer_tick:24
 
@@ -180,6 +199,37 @@ _fav_live_turn:
 	ldm.l	@er7+, er0-er3
 	jmp	@multi_knob_finish:24
 .Lstock:
+	jsr	@clear_stale_temp_focus:24
+	; Preserve temporary F-LIST focus (0xff2024 bit 1) across stock
+	; multi_knob_adjust_dispatch: toast adjusters call
+	; softkey_clear_temp_and_arm (0x00bcb6), clearing bit 1 after one click
+	; while rearming softkey_focus_timer.
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	btst	#1, r0l
+	beq	.Lstock_tail:8
+	mov.b	@softkey_temp_func_id:24, r0l
+	cmp.b	#0x2a, r0l
+	bhi	.Lstock_tail:8
+	mov.w	@softkey_focus_timer:24, r1
+	beq	.Lstock_tail:8
+	mov.b	r0l, r1l
+	mov.w	r1, @-er7
+	jsr	@multi_knob_clear_temp_toast:24
+	jsr	@multi_knob_route_continue:24
+	mov.w	@er7+, r1
+	mov.w	@softkey_focus_timer:24, r0
+	beq	.Lstock_done:8
+	mov.b	@panel_popup_screen_flags:24, r0l
+	and.b	#0xf8, r0l
+	bne	.Lstock_done:8
+	mov.b	@softkey_temp_func_id:24, r0l
+	cmp.b	r1l, r0l
+	bne	.Lstock_done:8
+	bset	#1, @cw_edit_and_list_flags:24
+.Lstock_done:
+	ldm.l	@er7+, er0-er3
+	rts
+.Lstock_tail:
 	ldm.l	@er7+, er0-er3
 	jsr	@multi_knob_clear_temp_toast:24
 	jmp	@multi_knob_route_continue:24
