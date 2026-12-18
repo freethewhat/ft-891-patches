@@ -117,7 +117,7 @@ class RecommendedPackAcceptanceTests(RecommendedDistStack, RadioTestCase):
         with self.hold("F"):
             self.turn_multi(-2, step_ms=50, settle_ms=100)
             # MAIN may be rebuilding the next frame; read the displayed one.
-            self.assert_toast("HF SSB PWR", board="panel")
+            self.assert_toast("AUTO:HF SSB", board="panel")
         self.assertLess(int(self.cat("PC;")[2:5]), before_watts)
         # Dismiss the active live toast cleanly (stock FT-891 uses the first keypress
         # while a toast is open to clear softkey_focus_timer rather than open F-LIST).

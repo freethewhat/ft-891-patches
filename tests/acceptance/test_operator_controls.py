@@ -332,7 +332,7 @@ class RecommendedModeKeysJourneys(RecommendedModeKeysStack, RadioTestCase):
         self.assert_multi_focus_lifecycle(
             read_target=lambda: _parse_int_cat(self.cat("PC;"), "PC"),
             steps=(-1, -1, 1),
-            toast_substr="HF PWR",
+            toast_substr="AUTO:HF OTHER",
             hold_modifier="F",
             dismiss="f",
         )

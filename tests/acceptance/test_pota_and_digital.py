@@ -70,7 +70,7 @@ class PotaAndDigitalJourneys(RecommendedDistStack, RadioTestCase):
             read_target=lambda: _parse_int_cat(self.cat("EX1604;"), "EX1604"),
             steps=(-1, -1, 1),
             guard=lambda: _parse_int_cat(self.cat("EX1603;"), "EX1603"),
-            toast_substr="50M SSB PWR",
+            toast_substr="AUTO:50M SSB",
             hold_modifier="F",
             dismiss="f",
         )

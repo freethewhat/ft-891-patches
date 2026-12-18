@@ -13,6 +13,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "include/dynamic_power.h"
+
 #define KEY_CODE_F 1u
 #define KEY_CODE_A 2u
 #define KEY_CODE_B 3u
@@ -68,6 +70,7 @@ typedef struct {
     uint8_t synth_tx_pwr_band_group; /* 0xff23af: 0..3 HF, 4..5 50 MHz */
     uint8_t synth_tx_mode_id;        /* 0xff23ab: 0/1 SSB, 4 AM, else other */
     uint8_t live_menu; /* zero when the live overlay is closed */
+    bool live_is_auto; /* true when live_menu was opened via TOOL:PWR (tag 0x51) */
     unsigned int beep_error_calls;
     bool func_press_arms_aux;
 
@@ -102,14 +105,18 @@ static inline bool fav_entry_is_valid(uint8_t val) {
 }
 
 static inline uint8_t fav_resolve_tx_pwr(const MenuFavState *s) {
-    uint8_t idx = (s->synth_tx_pwr_band_group < 4u) ? 0x84u : 0x87u;
-    if (s->synth_tx_mode_id < 2u) {
-        return idx;
-    }
-    if (s->synth_tx_mode_id == 4u) {
-        return (uint8_t)(idx + 1u);
-    }
-    return (uint8_t)(idx + 2u);
+    return dp_shared_resolve_tx_pwr(s->synth_tx_pwr_band_group, s->synth_tx_mode_id);
+}
+
+static inline void fav_live_format_toast(
+    const MenuFavState *s,
+    uint8_t toast_buf[28],
+    const uint8_t formatted_value[14],
+    const uint8_t stock_title[14]
+) {
+    dp_shared_format_menu_toast(
+        toast_buf, s->live_menu, s->live_is_auto, formatted_value, stock_title
+    );
 }
 
 static inline int fav_key_to_slot(uint8_t key_code) {
@@ -322,13 +329,16 @@ static inline bool fav_multi_press_step(MenuFavState *s) {
         return true;
     }
 
+    bool is_auto = false;
     if (entry == TOOL_PWR_CODE) {
         entry = fav_resolve_tx_pwr(s);
+        is_auto = true;
     }
     if (entry == 0x0cu || entry == 0x62u || (entry >= 0x84u && entry <= 0x89u)) {
         if (!(s->radio_mode_flags & 0x06u) && !(s->panel_popup_screen_flags & 0x08u) &&
             !(s->panel_special_mode_flags & 2u)) {
             s->live_menu = entry;
+            s->live_is_auto = is_auto;
         }
     } else {
         s->menu_selected_index = entry;

@@ -10,15 +10,15 @@ FRAM_SKP_OVERRIDES = 0x5BB4
 POWER_REGS = 0xFF8DCC  # 16-01..16-06 live watt bytes (6 B)
 
 BUCKETS = (
-    # (freq_cat, mode_cat, menu_id, title, slot_idx)
-    ("FA014200000;", "MD02;", "16-01", "HF SSB PWR", 0),
-    ("FA007150000;", "MD05;", "16-02", "HF AM PWR", 1),
-    ("FA014060000;", "MD03;", "16-03", "HF PWR", 2),
-    ("FA014074000;", "MD0C;", "16-03", "HF PWR", 2),
-    ("FA050125000;", "MD02;", "16-04", "50M SSB PWR", 3),
-    ("FA050400000;", "MD05;", "16-05", "50M AM PWR", 4),
-    ("FA050090000;", "MD03;", "16-06", "50M PWR", 5),
-    ("FA052525000;", "MD04;", "16-06", "50M PWR", 5),
+    # (freq_cat, mode_cat, menu_id, preview_title, auto_toast_title, slot_idx)
+    ("FA014200000;", "MD02;", "16-01", "HF SSB PWR", "AUTO:HF SSB", 0),
+    ("FA007150000;", "MD05;", "16-02", "HF AM PWR", "AUTO:HF AM", 1),
+    ("FA014060000;", "MD03;", "16-03", "HF PWR", "AUTO:HF OTHER", 2),
+    ("FA014074000;", "MD0C;", "16-03", "HF PWR", "AUTO:HF OTHER", 2),
+    ("FA050125000;", "MD02;", "16-04", "50M SSB PWR", "AUTO:50M SSB", 3),
+    ("FA050400000;", "MD05;", "16-05", "50M AM PWR", "AUTO:50M AM", 4),
+    ("FA050090000;", "MD03;", "16-06", "50M PWR", "AUTO:50M OTHER", 5),
+    ("FA052525000;", "MD04;", "16-06", "50M PWR", "AUTO:50M OTHER", 5),
 )
 
 
@@ -48,12 +48,7 @@ class DynamicPowerFullStackTests(RadioTestCase):
         )
 
     def _assert_shift_multi_power(self, title: str, watts: int) -> None:
-        self.assert_on_operating_screen()
-        self.assert_toast(title, board="panel")
-        pos = OP_OFF_TOAST_CENTER
-        payload = self.operating_payload(board="panel")
-        self.assertEqual(payload[pos : pos + 14].strip(), title.encode())
-        self.assertEqual(payload[pos + 14 : pos + 28].strip(), str(watts).encode())
+        self._assert_live_power(title, watts)
 
     def _set_split_rx_tx(
         self, rx_freq: str, rx_mode: str, tx_freq: str, tx_mode: str
@@ -86,17 +81,18 @@ class DynamicPowerFullStackTests(RadioTestCase):
 
     def _step_and_assert_shift_multi_power(
         self,
-        title: str,
+        preview_title: str,
+        auto_title: str,
         slot: int,
         expected: bytearray,
         steps: tuple[int, ...] = (-1, -1, 1),
     ) -> None:
         with self.hold("F"):
-            self.assert_sub_line(f"MLT:{title}", board="panel")
+            self.assert_sub_line(f"MLT:{preview_title}", board="panel")
             for step in steps:
                 self.turn_multi(step)
                 expected[slot] += step
-                self._assert_shift_multi_power(title, expected[slot])
+                self._assert_shift_multi_power(auto_title, expected[slot])
                 self.assert_ram(POWER_REGS, bytes(expected))
         self.tap("F")
         self.assert_on_operating_screen()
@@ -127,18 +123,18 @@ class DynamicPowerFullStackTests(RadioTestCase):
 
         # 2. Walk every band/mode bucket and verify plain key, FAV, and Shift MULTI resolve & edit it.
         expected = bytearray(self.ram(POWER_REGS, 6))
-        for freq_cmd, mode_cmd, _, title, slot in BUCKETS:
-            with self.subTest(title=title, mode=mode_cmd):
+        for freq_cmd, mode_cmd, _, preview_title, auto_title, slot in BUCKETS:
+            with self.subTest(title=auto_title, mode=mode_cmd):
                 self._set_band_mode(freq_cmd, mode_cmd)
                 # Shift preview shows exact resolved bucket untruncated
                 with self.hold("F"):
-                    self.assert_sub_line(f"MLT:{title}", board="panel")
-                # FAV F+B opens live overlay for resolved bucket
+                    self.assert_sub_line(f"MLT:{preview_title}", board="panel")
+                # FAV F+B opens live overlay with AUTO:... title + W suffix
                 self.chord("F", "B")
-                self._assert_live_power(title, expected[slot])
+                self._assert_live_power(auto_title, expected[slot])
                 self.turn_multi(-1)
                 expected[slot] -= 1
-                self._assert_live_power(title, expected[slot])
+                self._assert_live_power(auto_title, expected[slot])
                 self.assert_ram(POWER_REGS, bytes(expected))
                 self.tap("MULTI")
 
@@ -146,13 +142,13 @@ class DynamicPowerFullStackTests(RadioTestCase):
         self._set_band_mode("FA050090000;", "MD03;")
         self.highlight_mod(b"PWR  ")
         self.tap("MULTI")
-        self._assert_live_power("50M PWR", expected[5])
+        self._assert_live_power("AUTO:50M OTHER", expected[5])
         self.turn_multi(-1)
         expected[5] -= 1
-        self._assert_live_power("50M PWR", expected[5])
+        self._assert_live_power("AUTO:50M OTHER", expected[5])
         self.tap("F")
 
-        # 4. Cross-band / cross-mode Split: VFO-A RX 40m CW, VFO-B TX 6m SSB -> edits 16-04 (50M SSB PWR)!
+        # 4. Cross-band / cross-mode Split: VFO-A RX 40m CW, VFO-B TX 6m SSB -> edits 16-04 (AUTO:50M SSB)!
         self._set_band_mode("FA007030000;", "MD03;")
         self.assertEqual(self.cat("FB050125000;", wait_ms=150), "")
         self.assertEqual(self.cat("ST1;", wait_ms=150), "")
@@ -163,14 +159,14 @@ class DynamicPowerFullStackTests(RadioTestCase):
         # Confirm Split is active with RX=40m CW and TX=6m USB
         self.assertEqual(self.cat("ST;"), "ST1;")
         self.assertEqual(self.cat("MD0;"), "MD03;")
-        # Invoke FAV F+B: MUST target TX VFO bucket (50M SSB PWR, slot 3), leaving HF CW (slot 2) untouched!
+        # Invoke FAV F+B: MUST target TX VFO bucket (AUTO:50M SSB, slot 3), leaving HF CW (slot 2) untouched!
         with self.hold("F"):
             self.assert_sub_line("MLT:50M SSB PWR", board="panel")
         self.chord("F", "B")
-        self._assert_live_power("50M SSB PWR", expected[3])
+        self._assert_live_power("AUTO:50M SSB", expected[3])
         self.turn_multi(-1)
         expected[3] -= 1
-        self._assert_live_power("50M SSB PWR", expected[3])
+        self._assert_live_power("AUTO:50M SSB", expected[3])
         self.assert_ram(POWER_REGS, bytes(expected))
         self.tap("MULTI")
         self.assertEqual(self.cat("ST0;", wait_ms=150), "")
@@ -221,13 +217,13 @@ class DynamicPowerFullStackTests(RadioTestCase):
         cursor = self.ram(0xFF8CD6, 2)
         expected = bytearray(self.ram(POWER_REGS, 6))
 
-        for freq_cmd, mode_cmd, _, title, slot in BUCKETS:
-            with self.subTest(title=title, mode=mode_cmd):
+        for freq_cmd, mode_cmd, _, _, auto_title, slot in BUCKETS:
+            with self.subTest(title=auto_title, mode=mode_cmd):
                 self._set_band_mode(freq_cmd, mode_cmd)
                 self.assert_softkey(0, "PWR", board="panel")
                 self.tap("A")
                 self._step_and_assert_live_power(
-                    title, slot, expected, steps=(-1, -1, 1), cursor=cursor
+                    auto_title, slot, expected, steps=(-1, -1, 1), cursor=cursor
                 )
                 self.tap("MULTI")
                 self.assert_on_operating_screen()
@@ -236,12 +232,12 @@ class DynamicPowerFullStackTests(RadioTestCase):
                 self.turn_multi(1)
                 self.assert_ram(POWER_REGS, bytes(expected))
 
-        # Cross-band / cross-mode Split: 40m CW RX / 6m USB TX -> plain [A] edits 50M SSB PWR (16-04).
+        # Cross-band / cross-mode Split: 40m CW RX / 6m USB TX -> plain [A] edits AUTO:50M SSB (16-04).
         self._set_split_rx_tx("FA007030000;", "MD03;", "FB050125000;", "MD02;")
         self.assert_softkey(0, "PWR", board="panel")
         self.tap("A")
         self._step_and_assert_live_power(
-            "50M SSB PWR", 3, expected, steps=(-1, -1, 1), cursor=cursor
+            "AUTO:50M SSB", 3, expected, steps=(-1, -1, 1), cursor=cursor
         )
         self.tap("MULTI")
         self.assertIsNone(self.toast(board="panel"))
@@ -262,18 +258,18 @@ class DynamicPowerFullStackTests(RadioTestCase):
         self.assert_fram(FRAM_SM_BASE, bytes([ord("S"), 0xCA, 0xA5]))
 
         expected = bytearray(self.ram(POWER_REGS, 6))
-        for freq_cmd, mode_cmd, _, title, slot in (
-            ("FA014200000;", "MD02;", "16-01", "HF SSB PWR", 0),
-            ("FA007150000;", "MD05;", "16-02", "HF AM PWR", 1),
-            ("FA014060000;", "MD03;", "16-03", "HF PWR", 2),
-            ("FA050125000;", "MD02;", "16-04", "50M SSB PWR", 3),
-            ("FA050400000;", "MD05;", "16-05", "50M AM PWR", 4),
-            ("FA050090000;", "MD03;", "16-06", "50M PWR", 5),
+        for freq_cmd, mode_cmd, _, preview_title, auto_title, slot in (
+            ("FA014200000;", "MD02;", "16-01", "HF SSB PWR", "AUTO:HF SSB", 0),
+            ("FA007150000;", "MD05;", "16-02", "HF AM PWR", "AUTO:HF AM", 1),
+            ("FA014060000;", "MD03;", "16-03", "HF PWR", "AUTO:HF OTHER", 2),
+            ("FA050125000;", "MD02;", "16-04", "50M SSB PWR", "AUTO:50M SSB", 3),
+            ("FA050400000;", "MD05;", "16-05", "50M AM PWR", "AUTO:50M AM", 4),
+            ("FA050090000;", "MD03;", "16-06", "50M PWR", "AUTO:50M OTHER", 5),
         ):
-            with self.subTest(title=title):
+            with self.subTest(title=auto_title):
                 self._set_band_mode(freq_cmd, mode_cmd)
                 self._step_and_assert_shift_multi_power(
-                    title, slot, expected, steps=(-1, -1, 1)
+                    preview_title, auto_title, slot, expected, steps=(-1, -1, 1)
                 )
 
         # Simplex VFO swap (SV;): VFO-A 20m USB <-> VFO-B 6m CW.
@@ -285,19 +281,21 @@ class DynamicPowerFullStackTests(RadioTestCase):
         self.assertEqual(self.cat("SV;", wait_ms=150), "")
 
         self._step_and_assert_shift_multi_power(
-            "HF SSB PWR", 0, expected, steps=(-1, -1, 1)
+            "HF SSB PWR", "AUTO:HF SSB", 0, expected, steps=(-1, -1, 1)
         )
         self.assertEqual(self.cat("SV;", wait_ms=150), "")
         self._step_and_assert_shift_multi_power(
-            "50M PWR", 5, expected, steps=(-1, -1, 1)
+            "50M PWR", "AUTO:50M OTHER", 5, expected, steps=(-1, -1, 1)
         )
         self.assertEqual(self.cat("SV;", wait_ms=150), "")
-        self._step_and_assert_shift_multi_power("HF SSB PWR", 0, expected, steps=(1,))
+        self._step_and_assert_shift_multi_power(
+            "HF SSB PWR", "AUTO:HF SSB", 0, expected, steps=(1,)
+        )
 
-        # Cross-band / cross-mode Split: 40m CW RX / 6m USB TX -> edits 16-04 (50M SSB PWR).
+        # Cross-band / cross-mode Split: 40m CW RX / 6m USB TX -> edits 16-04 (AUTO:50M SSB).
         self._set_split_rx_tx("FA007030000;", "MD03;", "FB050125000;", "MD02;")
         self._step_and_assert_shift_multi_power(
-            "50M SSB PWR", 3, expected, steps=(-1, -1, 1)
+            "50M SSB PWR", "AUTO:50M SSB", 3, expected, steps=(-1, -1, 1)
         )
         self.assertEqual(self.cat("ST0;", wait_ms=150), "")
         self.assert_wdt_healthy()
@@ -316,9 +314,9 @@ class DynamicPowerFullStackTests(RadioTestCase):
 
         expected = bytearray(self.ram(POWER_REGS, 6))
         for freq_cmd, mode_cmd, title, slot in (
-            ("FA014200000;", "MD02;", "HF SSB PWR", 0),
-            ("FA014060000;", "MD03;", "HF PWR", 2),
-            ("FA014074000;", "MD0C;", "HF PWR", 2),
+            ("FA014200000;", "MD02;", "AUTO:HF SSB", 0),
+            ("FA014060000;", "MD03;", "AUTO:HF OTHER", 2),
+            ("FA014074000;", "MD0C;", "AUTO:HF OTHER", 2),
         ):
             with self.subTest(mode=mode_cmd):
                 self._set_band_mode(freq_cmd, mode_cmd)
@@ -340,7 +338,7 @@ class DynamicPowerFullStackTests(RadioTestCase):
 
         expected = bytearray(self.ram(POWER_REGS, 6))
         self.tap("A")
-        self._assert_live_power("HF SSB PWR", expected[0])
+        self._assert_live_power("AUTO:HF SSB", expected[0])
 
         # Key PTT mid-overlay: aborts live PWR immediately and blocks turns/re-entry while TXing.
         self.ptt(True)
@@ -385,26 +383,28 @@ class DynamicPowerFullStackTests(RadioTestCase):
         # Edit HF SSB via plain P1 [A]
         self._set_band_mode("FA014200000;", "MD02;")
         self.tap("A")
-        self._step_and_assert_live_power("HF SSB PWR", 0, expected, steps=(-2,))
+        self._step_and_assert_live_power("AUTO:HF SSB", 0, expected, steps=(-2,))
         self.tap("MULTI")
 
         # Edit HF CW via universal P2 [A]
         self.chord("F", "CLAR")
         self._set_band_mode("FA014060000;", "MD03;")
         self.tap("A")
-        self._step_and_assert_live_power("HF PWR", 2, expected, steps=(-3,))
+        self._step_and_assert_live_power("AUTO:HF OTHER", 2, expected, steps=(-3,))
         self.tap("MULTI")
         self.chord("F", "CLAR")
 
         # Edit 6m SSB via FAV [F]+[B]
         self._set_band_mode("FA050125000;", "MD02;")
         self.chord("F", "B")
-        self._step_and_assert_live_power("50M SSB PWR", 3, expected, steps=(-4,))
+        self._step_and_assert_live_power("AUTO:50M SSB", 3, expected, steps=(-4,))
         self.tap("MULTI")
 
         # Edit 6m CW via [F]+turn MULTI
         self._set_band_mode("FA050090000;", "MD03;")
-        self._step_and_assert_shift_multi_power("50M PWR", 5, expected, steps=(-5,))
+        self._step_and_assert_shift_multi_power(
+            "50M PWR", "AUTO:50M OTHER", 5, expected, steps=(-5,)
+        )
 
         self.power_cycle()
 
@@ -419,14 +419,14 @@ class DynamicPowerFullStackTests(RadioTestCase):
             self.assert_softkey(1, "PWR", inverted=True, board="panel")
             self.assert_sub_line("MLT:50M PWR", board="panel")
         self.chord("F", "B")
-        self._assert_live_power("50M PWR", expected[5])
+        self._assert_live_power("AUTO:50M OTHER", expected[5])
         self.tap("MULTI")
 
         # Switch back to 20m USB and verify persisted plain P1 [A] opens at saved watts.
         self._set_band_mode("FA014200000;", "MD02;")
         self.assert_softkey(0, "PWR", board="panel")
         self.tap("A")
-        self._assert_live_power("HF SSB PWR", expected[0])
+        self._assert_live_power("AUTO:HF SSB", expected[0])
         self.tap("MULTI")
         self.assert_wdt_healthy()
 

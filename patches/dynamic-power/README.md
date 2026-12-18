@@ -2,7 +2,7 @@
 
 Adds a single band- and mode-aware TX power shortcut (**`MODS → PWR`**, `TOOL:PWR`, permanent code `0xa5`) that resolves the active transmit VFO's stock power register (`16-01` through `16-06`) at runtime.
 
-**0.1.0 · Simulator tested.** MAIN `01-10` only. Requires [Function Pages](../function-pages/README.md). Zero new scratch RAM, zero new FRAM, and zero stock hooks. See the [bench card](bench-card.md).
+**0.2.0 · Simulator tested.** MAIN `01-10` only. Requires [Function Pages](../function-pages/README.md). Zero new scratch RAM, zero new FRAM, and zero stock hooks. See the [bench card](bench-card.md).
 
 ## How it works
 
@@ -12,14 +12,14 @@ Stock FT-891 firmware stores TX power in six separate numbered Menu rows dependi
 
 | TX Band Group (`0xFF23AF`) | TX Mode (`0xFF23AB`) | Resolved Menu | Index | Live Box Title |
 | --- | --- | --- | --- | --- |
-| `< 4` (HF) | `0` or `1` (LSB / USB) | `16-01` | `0x84` | `HF SSB PWR` |
-| `< 4` (HF) | `4` (AM) | `16-02` | `0x85` | `HF AM PWR` |
-| `< 4` (HF) | `2, 3, 5..9` (CW / FM / RTTY / DATA) | `16-03` | `0x86` | `HF PWR` |
-| `>= 4` (50 MHz) | `0` or `1` (LSB / USB) | `16-04` | `0x87` | `50M SSB PWR` |
-| `>= 4` (50 MHz) | `4` (AM) | `16-05` | `0x88` | `50M AM PWR` |
-| `>= 4` (50 MHz) | `2, 3, 5..9` (CW / FM / RTTY / DATA) | `16-06` | `0x89` | `50M PWR` |
+| `< 4` (HF) | `0` or `1` (LSB / USB) | `16-01` | `0x84` | `AUTO:HF SSB` |
+| `< 4` (HF) | `4` (AM) | `16-02` | `0x85` | `AUTO:HF AM` |
+| `< 4` (HF) | `2, 3, 5..9` (CW / FM / RTTY / DATA) | `16-03` | `0x86` | `AUTO:HF OTHER` |
+| `>= 4` (50 MHz) | `0` or `1` (LSB / USB) | `16-04` | `0x87` | `AUTO:50M SSB` |
+| `>= 4` (50 MHz) | `4` (AM) | `16-05` | `0x88` | `AUTO:50M AM` |
+| `>= 4` (50 MHz) | `2, 3, 5..9` (CW / FM / RTTY / DATA) | `16-06` | `0x89` | `AUTO:50M OTHER` |
 
-- **With [Menu Favorites](../menu-favorites/README.md) (`FPW1`):** closes any active aux popup and opens the live RX power overlay showing the resolved title and current watts. Turn **MULTI** to step and save; tap **MULTI** or **F**, or wait ~3 seconds, to dismiss. The resolved register stays latched for the open session so the displayed title always matches what MULTI edits.
+- **With [Menu Favorites 1.11+](../menu-favorites/README.md) (`FDP1`):** closes any active aux popup and opens the live RX power overlay showing the `AUTO:...` title on line 1 and current watts with a `W` suffix (e.g. `100W`) on line 2. Turn **MULTI** to step and save; tap **MULTI** or **F**, or wait ~3 seconds, to dismiss. The resolved register stays latched for the open session so the displayed title always matches what MULTI edits. (Falls back to legacy `FPW1` stock titles on older Menu Favorites `0.3`–`1.10`.)
 - **Without Menu Favorites:** falls back cleanly to stock Menu browse on the resolved `16-01`–`16-06` row.
 
 ## Assigning `PWR` to shortcuts
@@ -37,7 +37,7 @@ Note: [Menu Favorites 1.10](../menu-favorites/README.md) and [Shift MULTI 0.5](.
 
 | Resource | Usage | Notes |
 | --- | --- | --- |
-| MAIN flash cave | `0x4ED00`–`0x4EDF7` (248 B) | Single callback + RX guard + TX-VFO resolver. |
+| MAIN flash cave | `0x4ED00`–`0x4EE0F` (272 B) | Single callback + RX guard + shared TX-VFO resolver (`include/dynamic_power.inc`). |
 | Function Pages slot | Slot 5 (`0x49014`), descriptor `0x49E28` | Keeps existing tool display order intact. |
 | MAIN scratch RAM | 0 B | Stateless. |
 | External SPI FRAM | 0 B | No persistent storage. |

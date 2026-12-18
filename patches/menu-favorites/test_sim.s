@@ -107,6 +107,8 @@ sim_turn_mode:
 	.space 1
 sim_turn_seen_bit1:
 	.space 1
+sim_allow_fmt:
+	.space 1
 
 	.align 4
 	.global live_focus, live_ticks
@@ -144,8 +146,17 @@ synth_tx_mode_id: .space 1
 	.global softkey_focus_timer_tick
 menu_edit_step:
 menu_save_if_dirty:
-menu_item_format_value:
 	bra	.Lstub_bad_fram:16	; must not reach a stock editor on recall
+menu_item_format_value:
+	mov.b	@sim_allow_fmt:24, r1l
+	beq	.Lstub_bad_fram:16
+	mov.b	#'5', r0l
+	mov.b	r0l, @er3+
+	mov.b	#'0', r0l
+	mov.b	r0l, @er3+
+	mov.b	#' ', r0l
+	mov.b	r0l, @er3+
+	rts
 multi_knob_clear_temp_toast:
 multi_knob_finish:
 softkey_focus_timer_tick:
@@ -816,7 +827,7 @@ _main:
 	mov.b	@sim_payload+109:24, r0l
 	cmp.b	#0x52, r0l		; 'R'
 	bne	.Lfail_17:16
-	; Cold reload 0xa5 and recall on 50 MHz CW (band=4, mode=2 -> 0x89)
+	; Cold reload 0xa5 and recall on 50 MHz CW (band=4, mode=2 -> auto 0x5189)
 	sub.w	r0, r0
 	mov.w	r0, @fav_ram_magic:24
 	jsr	@reset_state
@@ -829,9 +840,33 @@ _main:
 	cmp.b	#1, r0l
 	bne	.Lfail_17:16
 	mov.w	@live_focus:24, r0
-	cmp.w	#0x5089, r0
+	cmp.w	#0x5189, r0
 	bne	.Lfail_17:16
-	; HF AM (band=2, mode=4 -> 0x85)
+	; Render auto live frame -> "AUTO:50M OTHER" + "50W"
+	mov.b	#1, r0l
+	mov.b	r0l, @sim_allow_fmt:24
+	jsr	@_fav_live_frame
+	sub.b	r0l, r0l
+	mov.b	r0l, @sim_allow_fmt:24
+	mov.b	@live_box:24, r0l
+	cmp.b	#'A', r0l		; "AUTO:50M OTHER"
+	bne	.Lfail_17:16
+	mov.b	@live_box+5:24, r0l
+	cmp.b	#'5', r0l
+	bne	.Lfail_17:16
+	mov.b	@live_box+13:24, r0l
+	cmp.b	#'R', r0l
+	bne	.Lfail_17:16
+	mov.b	@live_box+14:24, r0l
+	cmp.b	#'5', r0l		; "50W"
+	bne	.Lfail_17:16
+	mov.b	@live_box+15:24, r0l
+	cmp.b	#'0', r0l
+	bne	.Lfail_17:16
+	mov.b	@live_box+16:24, r0l
+	cmp.b	#'W', r0l
+	bne	.Lfail_17:16
+	; HF AM (band=2, mode=4 -> auto 0x5185)
 	jsr	@reset_state
 	mov.b	#2, r0l
 	mov.b	r0l, @synth_tx_pwr_band_group:24
@@ -840,7 +875,33 @@ _main:
 	mov.b	#3, r0l
 	checked_chord
 	mov.w	@live_focus:24, r0
-	cmp.w	#0x5085, r0
+	cmp.w	#0x5185, r0
+	bne	.Lfail_17:16
+	; FDP1 direct call rejects non-power index (0x0c) without opening live_focus
+	sub.l	er0, er0
+	mov.l	er0, @live_focus:24
+	mov.b	#0x0c, r0l
+	jsr	@_fav_recall_auto_pwr
+	mov.w	@live_focus:24, r0
+	bne	.Lfail_17:16
+	; Direct 16-01 (0x5084) keeps stock menu_labels title + "50W"
+	mov.b	#'H', r0l
+	mov.b	r0l, @menu_labels + 132 * 35 + 15:24
+	mov.b	#0x84, r0l
+	jsr	@_fav_recall_menu
+	mov.w	@live_focus:24, r0
+	cmp.w	#0x5084, r0
+	bne	.Lfail_17:16
+	mov.b	#1, r0l
+	mov.b	r0l, @sim_allow_fmt:24
+	jsr	@_fav_live_frame
+	sub.b	r0l, r0l
+	mov.b	r0l, @sim_allow_fmt:24
+	mov.b	@live_box:24, r0l
+	cmp.b	#'H', r0l
+	bne	.Lfail_17:16
+	mov.b	@live_box+16:24, r0l
+	cmp.b	#'W', r0l
 	bne	.Lfail_17:16
 
 	; Put F-LIST WDH (0xca) in slot B and 18-03 (0x9e = VLC) in slot C

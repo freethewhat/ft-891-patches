@@ -359,14 +359,14 @@ menu_item_format_value:
 	mov.b	@menu_format_calls:24, r0l
 	inc.b	r0l
 	mov.b	r0l, @menu_format_calls:24
-	; Model a 15-byte formatter: the last byte must not spill into the next overlay.
+	; Model stock 15-byte formatter (digits without 'W'; shared toast appends 'W').
 	mov.b	#0x21, r0l
 	mov.b	r0l, @(14:16, er3)
 	mov.b	#0x35, r0l		; '5'
 	mov.b	r0l, @er3+
 	mov.b	#0x30, r0l		; '0'
 	mov.b	r0l, @er3+
-	mov.b	#0x57, r0l		; 'W'
+	mov.b	#0x20, r0l		; ' '
 	mov.b	r0l, @er3+
 	rts
 
@@ -565,7 +565,7 @@ _main:
 	cmp.b	#0xfe, r0l
 	bne	.Lfail_3:16
 
-	; Preserve the existing overlay bits and show the value on line 2.
+	; Preserve the existing overlay bits and show AUTO:HF SSB + 50W.
 	mov.b	#0x08, r0l
 	mov.b	r0l, @status_overlay_flags:24
 	mov.b	r0l, @next_overlay:24
@@ -578,7 +578,10 @@ _main:
 	cmp.b	#0x84, r0l
 	bne	.Lfail_4:16
 	mov.b	@toast_buf:24, r0l
-	cmp.b	#0x48, r0l		; 'H' of "HF SSB PWR"
+	cmp.b	#0x41, r0l		; 'A' of "AUTO:HF SSB   "
+	bne	.Lfail_4:16
+	mov.b	@toast_buf+5:24, r0l
+	cmp.b	#0x48, r0l		; 'H'
 	bne	.Lfail_4:16
 	mov.b	@status_overlay_flags:24, r0l
 	cmp.b	#0x09, r0l
@@ -589,8 +592,14 @@ _main:
 	mov.b	@toast_buf+14:24, r0l
 	cmp.b	#0x35, r0l		; '5' of "50W"
 	bne	.Lfail_4:16
+	mov.b	@toast_buf+15:24, r0l
+	cmp.b	#0x30, r0l		; '0'
+	bne	.Lfail_4:16
+	mov.b	@toast_buf+16:24, r0l
+	cmp.b	#0x57, r0l		; 'W'
+	bne	.Lfail_4:16
 
-	; 50 MHz CW (band=4, mode=2) resolves TOOL:PWR to 16-06 (0x89)
+	; 50 MHz CW (band=4, mode=2) resolves TOOL:PWR to 16-06 (0x89), auto tag 0xb5 -> "AUTO:50M OTHER" + "50W"
 	mov.b	#4, r0l
 	mov.b	r0l, @synth_tx_pwr_band_group:24
 	mov.b	#2, r0l
@@ -607,7 +616,30 @@ _main:
 	cmp.b	#0x89, r0l
 	bne	.Lfail_4:16
 	mov.b	@sm_ram_toast_entry:24, r0l
-	cmp.b	#0x89, r0l
+	cmp.b	#0xb5, r0l
+	bne	.Lfail_4:16
+	mov.l	#toast_buf, er3
+	jsr	@_sm_toast_overlay
+	mov.b	@toast_buf:24, r0l
+	cmp.b	#0x41, r0l		; 'A' of "AUTO:50M OTHER"
+	bne	.Lfail_4:16
+	mov.b	@toast_buf+13:24, r0l
+	cmp.b	#0x52, r0l		; 'R'
+	bne	.Lfail_4:16
+	mov.b	@toast_buf+16:24, r0l
+	cmp.b	#0x57, r0l		; 'W'
+	bne	.Lfail_4:16
+
+	; Direct 16-01 (0x84) uses stock menu_labels title ("HF SSB PWR") + "50W"
+	mov.b	#0x84, r0l
+	mov.b	r0l, @sm_ram_toast_entry:24
+	mov.l	#toast_buf, er3
+	jsr	@_sm_toast_overlay
+	mov.b	@toast_buf:24, r0l
+	cmp.b	#0x48, r0l		; 'H' of "HF SSB PWR"
+	bne	.Lfail_4:16
+	mov.b	@toast_buf+16:24, r0l
+	cmp.b	#0x57, r0l		; 'W'
 	bne	.Lfail_4:16
 
 	; Releasing [F] & turning plain MULTI in Quick Dial clears toast -> stock

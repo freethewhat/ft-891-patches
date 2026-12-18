@@ -6,12 +6,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "include/dynamic_power.h"
+
 #define SM_KEY_MULTI 0u
 #define SM_KEY_F 1u
 #define SM_MATRIX_F_ONLY 0x02000000u
 
 #define SM_MENU_MAX_EDITABLE 0x9au /* 01-01..16-23 (excludes 17-01 RESET & 18-xx RO) */
-#define SM_TOOL_PWR_CODE 0xa5u     /* TOOL:PWR (band- and mode-aware dynamic TX power) */
+#define SM_TOOL_PWR_CODE DP_SHARED_ACTION_CODE /* TOOL:PWR (band- and mode-aware dynamic TX power) */
+#define SM_AUTO_TOAST_BASE 0xb0u   /* 0xb0..0xb5 = auto-resolved 16-01..16-06 */
+#define SM_AUTO_TOAST_MAX 0xb5u
 #define SM_FLIST_TAG_BASE 0xc0u    /* 0xc0..0xea = 0xc0 + func_id 0..42 */
 #define SM_FLIST_MAX_ID 0x2au      /* 42 */
 
@@ -123,14 +127,7 @@ static inline bool sm_entry_is_valid(uint8_t val) {
 }
 
 static inline uint8_t sm_resolve_tx_pwr(const ShiftMultiState *s) {
-    uint8_t idx = (s->synth_tx_pwr_band_group < 4u) ? 0x84u : 0x87u;
-    if (s->synth_tx_mode_id < 2u) {
-        return idx;
-    }
-    if (s->synth_tx_mode_id == 4u) {
-        return (uint8_t)(idx + 1u);
-    }
-    return (uint8_t)(idx + 2u);
+    return dp_shared_resolve_tx_pwr(s->synth_tx_pwr_band_group, s->synth_tx_mode_id);
 }
 
 static inline void sm_ensure_loaded(ShiftMultiState *s) {
@@ -262,8 +259,10 @@ static inline void sm_dispatch_binding(ShiftMultiState *s, uint8_t entry) {
     if ((s->panel_popup_screen_flags & 0x08u) != 0u) {
         sm_close_aux_popup(s);
     }
+    uint8_t toast_tag = entry;
     if (entry == SM_TOOL_PWR_CODE) {
         entry = sm_resolve_tx_pwr(s);
+        toast_tag = (uint8_t)(SM_AUTO_TOAST_BASE + (entry - DP_SHARED_MENU_HF_SSB));
     }
     if (entry >= SM_FLIST_TAG_BASE) {
         uint8_t func_id = (uint8_t)(entry - SM_FLIST_TAG_BASE);
@@ -323,7 +322,7 @@ static inline void sm_dispatch_binding(ShiftMultiState *s, uint8_t entry) {
         (uint8_t)(s->radio_mode_flags & (uint8_t)~SM_RADIO_DIRTY_BIT);
     s->menu_selected_index = saved_idx;
 
-    s->toast_entry = entry;
+    s->toast_entry = toast_tag;
     s->softkey_temp_func_id = SM_TOAST_SENTINEL;
     s->cw_edit_and_list_flags =
         (uint8_t)(s->cw_edit_and_list_flags | SM_CW_TEMP_FUNC_BIT);
@@ -381,18 +380,28 @@ stock:
     s->last_stock_adjust_popup_flags = s->panel_popup_screen_flags;
 }
 
-static inline bool sm_toast_overlay(ShiftMultiState *s) {
+static inline bool sm_toast_overlay_with_labels(
+    ShiftMultiState *s,
+    const uint8_t formatted_value[14],
+    const uint8_t stock_title[14]
+) {
     if (s->softkey_focus_timer != 0u &&
         (s->cw_edit_and_list_flags & SM_CW_TEMP_FUNC_BIT) != 0u &&
         s->softkey_temp_func_id == SM_TOAST_SENTINEL &&
         s->ram_magic == SM_RAM_MAGIC) {
-        if (s->toast_entry <= SM_MENU_MAX_EDITABLE) {
-            for (int i = 0; i < 28; i++) {
-                s->toast_buf[i] = 0x20u;
-            }
+        bool is_auto = s->toast_entry >= SM_AUTO_TOAST_BASE &&
+                       s->toast_entry <= SM_AUTO_TOAST_MAX;
+        if (s->toast_entry <= SM_MENU_MAX_EDITABLE || is_auto) {
+            uint8_t idx = is_auto
+                              ? (uint8_t)(DP_SHARED_MENU_HF_SSB +
+                                          (s->toast_entry - SM_AUTO_TOAST_BASE))
+                              : s->toast_entry;
+            dp_shared_format_menu_toast(
+                s->toast_buf, idx, is_auto, formatted_value, stock_title
+            );
             s->status_overlay_flags |= 1u;
             s->menu_format_calls++;
-            s->last_menu_format_idx = s->toast_entry;
+            s->last_menu_format_idx = idx;
             return true;
         }
         if (s->toast_entry >= SM_FLIST_TAG_BASE &&
@@ -407,6 +416,13 @@ static inline bool sm_toast_overlay(ShiftMultiState *s) {
     s->stock_toast_calls++;
     s->last_stock_toast_temp_id = s->softkey_temp_func_id;
     return false;
+}
+
+static inline bool sm_toast_overlay(ShiftMultiState *s) {
+    static const uint8_t kBlank[14] = {
+        ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+    };
+    return sm_toast_overlay_with_labels(s, kBlank, kBlank);
 }
 
 static inline void sm_f_preview(

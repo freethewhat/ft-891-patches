@@ -21,11 +21,11 @@ class DialFeedback:
             for step, watts in ((-1, 49), (-1, 48), (1, 49)):
                 self.turn_multi(step)
                 self.assertIsNone(self.sub_line(board="panel"))
-                self.assert_toast("HF SSB PWR", board="panel")
+                self.assert_toast("AUTO:HF SSB", board="panel")
                 offset = OP_OFF_TOAST_CENTER
                 lines = self.operating_payload(board="panel")[offset : offset + 28]
-                self.assertEqual(lines[:14].strip(), b"HF SSB PWR")
-                self.assertEqual(lines[14:].strip(), str(watts).encode())
+                self.assertEqual(lines[:14].strip(), b"AUTO:HF SSB")
+                self.assertEqual(lines[14:].strip(), f"{watts}W".encode())
                 self.assert_ram(HF_SSB_PWR, bytes([watts]))
                 self.assert_lcd_changed(previous, region=(36, 16, 88, 22))
                 previous = self.lcd()
@@ -199,10 +199,10 @@ class ShiftMultiAcceptanceTests(DialFeedback, RadioTestCase):
     def test_dynamic_default_and_legacy_migration(self):
         # Erased FRAM defaults to TOOL:PWR and tracks band/mode with zero FRAM writes.
         for freq, mode, sub, title, addr, cat_check in (
-            ("FA014200000;", "MD02;", "MLT:HF SSB PWR", "HF SSB PWR", 0xFF8DCC, "PC;"),
-            ("FA014060000;", "MD03;", "MLT:HF PWR", "HF PWR", 0xFF8DCE, "PC;"),
-            ("FA050125000;", "MD03;", "MLT:50M PWR", "50M PWR", 0xFF8DD1, "PC;"),
-            ("FA050400000;", "MD05;", "MLT:50M AM PWR", "50M AM PWR", 0xFF8DD0, None),
+            ("FA014200000;", "MD02;", "MLT:HF SSB PWR", "AUTO:HF SSB", 0xFF8DCC, "PC;"),
+            ("FA014060000;", "MD03;", "MLT:HF PWR", "AUTO:HF OTHER", 0xFF8DCE, "PC;"),
+            ("FA050125000;", "MD03;", "MLT:50M PWR", "AUTO:50M OTHER", 0xFF8DD1, "PC;"),
+            ("FA050400000;", "MD05;", "MLT:50M AM PWR", "AUTO:50M AM", 0xFF8DD0, None),
         ):
             self.cat(freq)
             self.cat(mode)
@@ -211,6 +211,10 @@ class ShiftMultiAcceptanceTests(DialFeedback, RadioTestCase):
                 self.assert_sub_line(sub, board="panel")
                 self.turn_multi(-1)
                 self.assert_toast(title, board="panel")
+                offset = OP_OFF_TOAST_CENTER
+                lines = self.operating_payload(board="panel")[offset : offset + 28]
+                self.assertEqual(lines[:14].strip(), title.encode())
+                self.assertEqual(lines[14:].strip(), f"{before - 1}W".encode())
                 self.assert_ram(addr, bytes([before - 1]))
             self.tap("F")  # dismiss the active toast before the next preview
             self.assert_fram(FRAM_SM_BASE, b"\xff" * 3)
@@ -224,7 +228,7 @@ class ShiftMultiAcceptanceTests(DialFeedback, RadioTestCase):
         with self.hold("F"):
             self.assert_sub_line("MLT:50M PWR", board="panel")
             self.turn_multi(-1)
-            self.assert_toast("50M PWR", board="panel")
+            self.assert_toast("AUTO:50M OTHER", board="panel")
         self.tap("F")
         self.assert_fram(FRAM_SM_BASE, b"M\xca\x84")
 
@@ -241,6 +245,10 @@ class ShiftMultiAcceptanceTests(DialFeedback, RadioTestCase):
             self.assert_sub_line("MLT:HF SSB PWR", board="panel")
             self.turn_multi(-1)
             self.assert_toast("HF SSB PWR", board="panel")
+            offset = OP_OFF_TOAST_CENTER
+            lines = self.operating_payload(board="panel")[offset : offset + 28]
+            self.assertEqual(lines[:14].strip(), b"HF SSB PWR")
+            self.assertEqual(lines[14:].strip(), f"{hf_ssb_before - 1}W".encode())
         self.assert_ram(HF_SSB_PWR, bytes([hf_ssb_before - 1]))
         self.assert_ram(0xFF8DD1, bytes([sixm_cw_before]))
         self.assert_fram(FRAM_SM_BASE, b"S\xca\x84")
@@ -349,7 +357,8 @@ class ShiftMultiAcceptanceTests(DialFeedback, RadioTestCase):
                 with self.hold("F"):
                     self.turn_multi(-1 if target == 0x84 else 1)
                     self.assert_ram(0xFF8CD6, cursor)
-                    self.assert_ram(0xFF900B, bytes([target]))
+                    expected_toast = 0xB0 if target == 0x84 else target
+                    self.assert_ram(0xFF900B, bytes([expected_toast]))
                 self.assertNotEqual(self.fram(0x1E6, 200), before)
 
     def test_ptt_blocks_menu_writes(self):

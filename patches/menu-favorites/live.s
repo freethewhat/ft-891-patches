@@ -5,17 +5,18 @@
 	.section .text
 	.align 2
 	.global _fav_recall_menu
+	.global _fav_recall_auto_pwr
 	.global _fav_live_turn
 	.global _fav_live_tick
 	.global _fav_live_key
 	.global _fav_live_frame
 	.global live_rx, live_active
 
-; Optional caller ABI (FPW1): r0l = validated menu index, clobbers er0-er3.
+; Optional caller ABI (FPW1 at 0x44000): r0l = validated menu index, clobbers er0-er3.
 ; Call only for a recognized RX gesture. Caller owns key suppression/beep.
 _fav_recall_menu:
 	jsr	@live_supported:24
-	beq	.Lopen:8
+	beq	.Lopen_direct:8
 	; All other entries are browse-only, including reset and versions.
 	mov.b	r0l, @menu_selected_index:24
 	sub.b	r0l, r0l
@@ -25,14 +26,25 @@ _fav_recall_menu:
 	or.b	#0x08, r0l
 	mov.b	r0l, @radio_mode_flags:24
 	rts
-.Lopen:
+.Lopen_direct:
+	mov.b	#0x50, r1h		; direct live Menu tag
+	bra	.Lopen_tagged:8
+
+; Optional caller ABI (FDP1 at 0x43ff0): r0l = resolved power index (0x84..0x89).
+; Opens live RX power editing with tag 0x51 so the toast shows "AUTO:..." + "W".
+_fav_recall_auto_pwr:
+	cmp.b	#0x84, r0l
+	blo	.Ldeny:8
+	cmp.b	#0x89, r0l
+	bhi	.Ldeny:8
+	mov.b	#0x51, r1h		; auto-resolved TOOL:PWR tag
+.Lopen_tagged:
 	mov.b	r0l, r1l
 	jsr	@live_rx:24
 	beq	.Ldeny:8
 	; Don't replay movement sampled before the shortcut.
 	mov.b	@panel_enc2_raw:24, r0l
 	mov.b	r0l, @multi_knob_prev_raw:24
-	mov.b	#0x50, r1h
 	mov.w	r1, @live_focus:24
 .Lrefresh:
 	mov.w	#300, r0		; ~3 seconds, renewed on a turn
@@ -102,13 +114,22 @@ live_supported:
 .Lresult:
 	rts
 
-; Z clear only for an exact live tag and a running timer.
+; Z clear only for an exact live tag (0x50 direct, 0x51 auto power) and running timer.
 live_active:
 	mov.w	@live_focus:24, r0
 	cmp.b	#0x50, r0h
+	beq	.Lchk_direct:8
+	cmp.b	#0x51, r0h
 	bne	.Lunsafe:8
+	cmp.b	#0x84, r0l
+	blo	.Lunsafe:8
+	cmp.b	#0x89, r0l
+	bhi	.Lunsafe:8
+	bra	.Lchk_timer:8
+.Lchk_direct:
 	jsr	@live_supported:24
 	bne	.Lunsafe:8
+.Lchk_timer:
 	mov.w	@live_ticks:24, r0
 	rts
 live_close:
@@ -238,64 +259,12 @@ _fav_live_turn:
 ; stock top-center warning is left intact and renders after this box.
 _fav_live_frame:
 	jsr	@live_active:24
-	beq	.Lframe_done:16
+	beq	.Lframe_done:8
 	jsr	@live_rx:24
-	beq	.Lframe_done:16
-	stm.l	er4-er6, @-er7
-	; Stock formats a 15-byte value. Stage it in the first half of the
-	; 28-byte box so it can't run into the next field.
+	beq	.Lframe_done:8
+	mov.w	@live_focus:24, r0	; r0h = 0x50 (direct) or 0x51 (auto), r0l = menu_idx
+	and.b	#0x01, r0h		; r0h = 0 (direct) or 1 (auto)
 	mov.l	#live_box, er3
-	mov.b	#28, r1l
-	mov.b	#0x20, r0l
-.Lblank:
-	mov.b	r0l, @er3+
-	dec.b	r1l
-	bne	.Lblank:8
-	mov.l	#live_box, er3
-	mov.b	@live_focus+1:24, r0l
-	jsr	@menu_item_format_value:24
-	ldm.l	@er7+, er4-er6
-	mov.l	#live_box, er2
-	mov.l	#live_box+14, er3
-	mov.b	@live_focus+1:24, r0l
-	cmp.b	#0x84, r0l
-	bhs	.Lwatts:8
-	; Both stock choice tables fit (longest option: eight characters).
-	; Copy just the visible field before overwriting row one with the title.
-	mov.b	#14, r1l
-.Lchoice:
-	mov.b	@er2+, r0l
-	mov.b	r0l, @er3+
-	dec.b	r1l
-	bne	.Lchoice:8
-	bra	.Lname:8
-.Lwatts:
-	mov.b	#3, r1l			; 1..3 decimal digits
-.Ldigits:
-	mov.b	@er2+, r0l
-	cmp.b	#0x30, r0l
-	blo	.Lunit:8
-	cmp.b	#0x39, r0l
-	bhi	.Lunit:8
-	mov.b	r0l, @er3+
-	dec.b	r1l
-	bne	.Ldigits:8
-.Lunit:
-	mov.b	#0x57, r0l		; W
-	mov.b	r0l, @er3
-.Lname:
-	mov.b	@live_focus+1:24, r0l
-	mov.b	#35, r0h
-	mulxu.b	r0h, r0
-	extu.l	er0
-	add.l	#menu_labels+15, er0
-	mov.l	#live_box, er2
-	mov.b	#14, r1l
-.Ltitle:
-	mov.b	@er0+, r1h
-	mov.b	r1h, @er2+
-	dec.b	r1l
-	bne	.Ltitle:8
-	bset	#0, @status_overlay_flags:24
+	jmp	@_fav_format_menu_toast:24
 .Lframe_done:
 	rts

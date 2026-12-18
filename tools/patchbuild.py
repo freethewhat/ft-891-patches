@@ -724,7 +724,9 @@ def link_target(target, root, bindir, gcc_image, work):
 
     def assemble(source, obj):
         subprocess.run(
-            [tool("as"), "-mach=h8300sx", "-o", obj, source], cwd=root, check=True
+            [tool("as"), "-mach=h8300sx", "-I", ROOT, "-o", obj, source],
+            cwd=root,
+            check=True,
         )
 
     places = []

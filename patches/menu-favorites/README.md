@@ -6,6 +6,7 @@ Adds **three on-radio programmable shortcut slots** on **`[F]` + `[A]`**, **`[F]
 
 *(Mockup highlights the Shift-layer favorite boxes in red for clarity; they render as inverted monochrome black boxes on the actual 160×48 LCD.)*
 
+> **1.11 shares TX-VFO resolution and 28-byte toast formatting via `include/dynamic_power.inc`, adds `FDP1` (`0x43FEC` / `0x43FF0`) auto-power live recall, and labels dynamic `TOOL:PWR` toasts `AUTO:HF SSB` / `AUTO:HF AM` / `AUTO:HF OTHER` / `AUTO:50M SSB` / `AUTO:50M AM` / `AUTO:50M OTHER` with a `W` suffix while keeping stock titles for direct `16-01`–`16-06` favorites.** Simulator only.
 > **1.10 adds native band- and mode-aware TX power (`TOOL:PWR`, code `0xa5`) across Shift favorites (`FAV`), on-panel `MODS -> PWR` binding (`FBM1`), and CAT `FK` v1 (`FAV` and `MULTI,SHIFT`), and renames numbered `16-01` preview from `PWR` to `HSP` so `PWR` belongs exclusively to dynamic TX power.** Simulator only.
 > **1.8 configures [Shift MULTI 0.4+](../shift-multi/README.md#configure-over-cat) on any key layout.** Simulator only.
 > **1.7 adds [MODS and tool configuration](../softkey-pages/README.md#assign-mods-and-tools-over-cat) on both pages with Soft-key pages 1.3.** Simulator only.
@@ -198,8 +199,9 @@ Every one of the 159 numbered Menu items has a **globally unique 3-character mne
 `live.s` intercepts rotation before `shift-multi`. Only a live RX focus for `0x0C`, `0x62` or `0x84`–`0x89` can step the stock editor. Stage the stock 15-byte formatted value in the 28-byte box, then copy at most 14 characters to the second line. Only power gets a W suffix. Restore the Menu cursor before saving. The 10 ms tick cancels private focus without extending a stock timer. The outgoing operating-frame comparison sees the completed two-row box, including the PANEL enable flag. No synthetic F-LIST IDs.
 
 Optional MAIN interfaces:
-- **`FPW1` (`0x43FFC` / `0x44000`):** check `FPW1` at `0x43FFC` before calling `0x44000` with a validated numbered index in `r0l` from a normal RX gesture. Clobbers `er0`–`er3`. The caller handles the key event and beep.
+- **`FDP1` (`0x43FEC` / `0x43FF0`):** check `FDP1` at `0x43FEC` before calling `0x43FF0` with a resolved power Menu index (`0x84`–`0x89`) in `r0l` from a normal RX gesture. Opens live RX power editing with tag `0x51` so the center box displays `AUTO:...` + `W`. Used by Dynamic TX Power 0.2+.
 - **`FBM1` (`0x43FF4` / `0x43FF8`):** check `FBM1` at `0x43FF4` before calling `0x43FF8` (`r1l` = slot `0..2`, `r1h` = MODS tool code `0xa5`; returns `r0l = 1` on save, `0` on denial; preserves `er4`–`er6`). Used by Function Pages 0.7+ for on-panel `MODS -> F+A/B/C` binding.
+- **`FPW1` (`0x43FFC` / `0x44000`):** check `FPW1` at `0x43FFC` before calling `0x44000` with a validated numbered index in `r0l` from a normal RX gesture. Clobbers `er0`–`er3`. The caller handles the key event and beep.
 
 ### FK dispatch and persistence
 
@@ -280,7 +282,7 @@ returns `N` and `W` returns `VALUE` for dynamic proposals on valid destinations.
 | --- | --- | --- |
 | `key-bus` pointer slots | `press`/`short_release`/`long_hold`/`multi_press`/`f_chord` keys `2` (`[A]`), `3` (`[B]`), `5` (`[C]`) + `f_preview[0]` and `modal_key[2]` — 17 × 4 B | No CLAR or MULTI table slots. |
 | MAIN hooks | `0x00B940`, `0x02A940`, `0x019444` | Encoder route, tick and FK handler pointer. Display Bus slot 0 (`0x44300`) supplies the live toast. |
-| MAIN flash cave | `0x40600`–`0x40BD3`, `0x40C00`–`0x40EC6`, `0x43FF4`–`0x442F3`, `0x44400`–`0x44A1A`, `0x46000`–`0x46007`, `0x46500`–`0x467F3`, `0x46800`–`0x46955` (5640 B total) | FK uses 1563 + 8 + 711 + 756 + 342 B (3380 B). |
+| MAIN flash cave | `0x40600`–`0x40BDF`, `0x40C00`–`0x40FC3`, `0x43FEC`–`0x4428B`, `0x44400`–`0x44A1A`, `0x46000`–`0x46007`, `0x46500`–`0x467F3`, `0x46800`–`0x46955` (5809 B total) | Shared `include/dynamic_power.inc` toast formatter lives in `0x40C00`. |
 | MAIN scratch RAM | `0xFF9000`–`0xFF9005`, `0xFF9060`–`0xFF9063` (10 B) | Cache magic, FRAM mirror, live focus and countdown. |
 | External SPI FRAM | `0x5800`–`0x5803` (4 B) | Magic `'F'` + 3 slot bytes. |
 
