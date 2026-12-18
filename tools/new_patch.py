@@ -227,6 +227,7 @@ int main(void) {{
 
     (patch_dir / "entry.s").write_text(
         f"""; FT-891 {board.upper()} {release}: {slug} (skeleton — replace with patch logic).
+; Check include/ for shared guards and helpers before duplicating routines.
 
 \t.h8300sx
 \t.section .text
@@ -415,7 +416,7 @@ def main():
         lo, hi = info["fram_span"]
         print(f"  External FRAM: {lo:#x}..{hi - 1:#x} ({hi - lo} B)")
     print(
-        f"Next: link {args.slug}/README.md in patches/README.md, run `mise exec -- python -m tools.gen_catalog`, then `mise run check`."
+        f"Next: check include/ for shared helpers, link {args.slug}/README.md in patches/README.md, run `mise exec -- python -m tools.gen_catalog`, then `mise run check`."
     )
     return 0
 
