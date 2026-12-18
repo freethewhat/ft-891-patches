@@ -1,0 +1,109 @@
+name = "FT-891 SSB Voice-Memory CQ Repeat"
+version = "0.1.0"
+note = "Operator-attended SSB (USB/LSB, simplex) voice-memory CQ repeat using stock DVS playback, F-LIST PB voice-TX enable, and Menu 04-04 BEACON INTERVAL. Assign CH1..CH5 to A/B/C: short press plays once (stock), long hold repeats up to 5 times with Badge Bus readout; F-LIST stays 100% stock. Cancels immediately on any key, MULTI turn, PTT, dial/frequency/mode/split/PB change, fault, or empty slot. Simulator tested only."
+requires = ["key-bus", "lifecycle-bus", "badge-bus"]
+
+[testing]
+status = "cpu"
+tested_version = "0.1"
+note = "Draft simulator-only prototype; requires RadioSim DVS 0xC7 mock support and physical bench qualification before on-air use."
+
+[lifecycle]
+abi = 1
+slot = 1
+
+[allocations]
+[[allocations.main_ram]]
+start = 0xff9070
+end = 0xff9086
+note = "Volatile SSB voice-memory repeat state, operating-context snapshot, session cap, and countdown timers"
+
+[target.main]
+release = "01-10"
+
+[[target.main.place]]
+address = 0x4e400
+sources = ["entry.s"]
+over = "erased"
+size = 2072
+
+# Lifecycle Bus slot 1 (0x48200 + 1 * 4)
+[[target.main.ptr]]
+address = 0x48204
+symbol = "_vmr_lifecycle"
+over = "erased"
+
+# Badge Bus slot 2 (0x4D000 + 2 * 4)
+[[target.main.ptr]]
+address = 0x4d008
+symbol = "_vmr_badge"
+over = "erased"
+
+# Key Bus modal_key[6] (0x402A0 + 6 * 4) — receives all phases 0..5
+[[target.main.ptr]]
+address = 0x402b8
+symbol = "_vmr_modal_key"
+over = "erased"
+
+# Key Bus turn[3] (0x402C0 + 3 * 4)
+[[target.main.ptr]]
+address = 0x402cc
+symbol = "_vmr_turn"
+over = "erased"
+
+# Wrap stock dsp_rx_dispatch -> dsp_rx_dvs_reply_handler call to observe 0xC7 EOF/error
+[[target.main.hook]]
+address = 0x0203fe
+insn = "jsr"
+symbol = "_vmr_dvs_reply_hook"
+
+[target.main.symbols]
+vmr_ram = 0xff9070
+tx_abi = 0x42500
+tx_call = 0x42504
+menu_beacon_interval = 0xff8dc2
+operating_mode = 0xff2070
+ssb_mode_option_flags = 0xff207a
+proc_eq_and_split_flags = 0xff8cd3
+rx_hz = 0xff23a2
+panel_enc1_raw = 0xff241f
+debounced_key_matrix = 0xff2410
+panel_link_flags = 0xff202f
+dsp_link_flags = 0xff202c
+panel_test_mode_flags = 0xff2033
+panel_special_mode_flags = 0xff2045
+radio_mode_flags = 0xff2023
+cw_edit_and_list_flags = 0xff2024
+panel_list_screen_flags = 0xff2032
+panel_popup_screen_flags = 0xff2031
+panel_aux_popup_timer = 0xff247e
+softkey_focus_timer = 0xff247a
+key_event_flags = 0xff200f
+tuner_active_flags = 0xff202b
+vfo_temp_and_tx_flags = 0xff201a
+soft_key_assignments = 0xff8cee
+tx_rx_seq_state = 0xff23fc
+wait_display_flags = 0xff2011
+io_phdr = 0xfffba4
+io_port2 = 0xffff41
+mox_flags = 0xff2018
+cat_control_flags = 0xff2034
+cw_spot_flags = 0xff2019
+cw_mem_play_rec_flags = 0xff202e
+dvs_status_flags = 0xff2040
+dvs_dsp_ack_flags = 0xff2041
+dvs_channel_state = 0xff2e9c
+keyer_or_dvs_sel_ch = 0xff242f
+atas_active_and_tx_flags = 0xff2054
+wait_tuner_flags = 0xff2027
+scan_status_flags = 0xff2026
+swr_display_flags = 0xff2013
+dsp_rx_dvs_reply_handler = 0x02046c
+dvs_channel_play_or_toggle = 0x02950c
+dvs_stop_and_clear = 0x0293d0
+tx_band_check_update = 0x02eed2
+vfo_load_rx = 0x003a52
+memory_keyer_or_dvs_play_action = 0x0076f6
+beep_long_hold_confirm = 0x01e83a
+beep_error_tone = 0x01e86c
+beep_key_click = 0x01e7f4

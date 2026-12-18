@@ -1,0 +1,515 @@
+/*
+ * FT-891 MAIN 01-10: SSB Voice-Memory CQ Repeat reference model.
+ *
+ * Clean-room freestanding C99 behavioral model for patches/voice-memory-repeat.
+ * Mirrors entry.s state machine, stock 04-04 BEACON INTERVAL decoding,
+ * fail-closed TX/context/fault guards, and Badge Bus readout formatting.
+ */
+#ifndef FT891_VOICE_REPEAT_H
+#define FT891_VOICE_REPEAT_H
+
+#include <stdint.h>
+
+#define VMR_MAGIC                 0x5652u /* 'VR' cold-boot guard */
+
+#define VMR_STATE_IDLE            0u
+#define VMR_STATE_REQUEST_START   1u
+#define VMR_STATE_PLAYING         2u
+#define VMR_STATE_WAIT_RX         3u
+#define VMR_STATE_LISTEN          4u
+
+#define VMR_EOF_NONE              0u
+#define VMR_EOF_NORMAL            1u /* DSP 0xC7 (ch | 0x20) -> dvs_dsp_ack_flags bit 0 */
+#define VMR_EOF_ERROR             2u /* DSP 0xC7 (ch | 0x40) -> dvs_dsp_ack_flags bit 1 */
+
+#define VMR_EVENT_INIT            0u
+#define VMR_EVENT_TICK            1u
+#define VMR_EVENT_CANCEL          2u
+#define VMR_EVENT_CLEANUP         3u
+
+#define VMR_START_TIMEOUT_TICKS   250u   /* 2.5 s to reach confirmed TX */
+#define VMR_PLAY_TIMEOUT_TICKS    2500u  /* 25.0 s max single playback (20 s slot + margin) */
+#define VMR_WAIT_RX_TIMEOUT_TICKS 300u   /* 3.0 s max TX->RX teardown */
+#define VMR_MAX_REPEATS           5u     /* up to 5 repeats after initial play (6 plays max) */
+#define VMR_SUB_TICKS_PER_SEC     100u   /* 100 x 10 ms = 1 s */
+
+#define VMR_FLIST_CH1             25u
+#define VMR_FLIST_CH5             29u
+
+#define VMR_KEY_MULTI             0u
+#define VMR_KEY_A                 2u
+#define VMR_KEY_B                 3u
+#define VMR_KEY_C                 5u
+
+typedef struct {
+    /* Volatile patch RAM (0xFF9070..0xFF9086, 22 B) */
+    uint16_t magic;
+    uint8_t state;
+    uint8_t channel;
+    uint8_t pending_press;
+    uint8_t pending_ch;
+    uint8_t snap_mode;
+    uint8_t snap_enc1;
+    uint32_t snap_rx_hz;
+    uint8_t repeats_remaining;       /* 5..0 repeats left after current play */
+    uint8_t pending_key;             /* key code that started press / armed repeat (2=A,3=B,5=C) */
+    uint16_t phase_ticks;
+    uint16_t listen_secs;
+    uint8_t listen_sub;
+    uint8_t eof_seen;
+    uint8_t arm_hold_mask;           /* debounced_key_matrix[0] bit for held arming key */
+
+    /* Stock MAIN RAM / I/O inputs */
+    uint8_t debounced_key_matrix[4]; /* 0xFF2410..0xFF2413 */
+    uint8_t menu_beacon_interval;    /* 0xFF8DC2 (04-04 BEACON INTERVAL) */
+    uint8_t operating_mode;          /* 0xFF2070 (low nibble: 0=LSB, 1=USB) */
+    uint8_t ssb_mode_option_flags;   /* 0xFF207A (bit 1 = F-LIST PB voice TX enable) */
+    uint8_t proc_eq_and_split_flags; /* 0xFF8CD3 (bit 4 = SPLIT) */
+    uint32_t rx_hz;                  /* 0xFF23A2 (synth_rx_effective_hz) */
+    uint8_t panel_enc1_raw;          /* 0xFF241F */
+    uint8_t panel_link_flags;        /* 0xFF202F */
+    uint8_t dsp_link_flags;          /* 0xFF202C (bit 7 = DSP link ready) */
+    uint8_t panel_test_mode_flags;   /* 0xFF2033 (bit 3) */
+    uint8_t panel_special_mode_flags;/* 0xFF2045 (bits 7,1) */
+    uint8_t radio_mode_flags;        /* 0xFF2023 (bits 7,3,0) */
+    uint8_t cw_edit_and_list_flags;  /* 0xFF2024 (bit 7) */
+    uint8_t panel_list_screen_flags; /* 0xFF2032 (bits 7,6,4) */
+    uint8_t panel_popup_screen_flags;/* 0xFF2031 (bits 7..3) */
+    uint16_t panel_aux_popup_timer;  /* 0xFF247E */
+    uint16_t softkey_focus_timer;    /* 0xFF247A */
+    uint8_t key_event_flags;         /* 0xFF200F */
+    uint8_t tuner_active_flags;      /* 0xFF202B (bit 1 = scope active) */
+    uint8_t vfo_temp_and_tx_flags;   /* 0xFF201A (bit 6 = temp-memory preview) */
+    uint8_t soft_key_assignments[3]; /* 0xFF8CEE..0xFF8CF0 (A, B, C func IDs) */
+
+    uint8_t tx_rx_seq_state;         /* 0xFF23FC */
+    uint8_t wait_display_flags;      /* 0xFF2011 (bit 7 = TX active) */
+    uint8_t io_phdr;                 /* 0xFFFBA4 (bit 2 = RF gate) */
+    uint8_t io_port2;                /* 0xFFFF41 (active-low: b7 PTT, b6 TX-REQ, b4 DATA PTT, b3..2 CW) */
+    uint8_t mox_flags;               /* 0xFF2018 (bit 4 = DVS TX request) */
+    uint8_t cat_control_flags;       /* 0xFF2034 (bit 7 = CAT TX) */
+    uint8_t cw_spot_flags;           /* 0xFF2019 (bits 2..1) */
+    uint8_t cw_mem_play_rec_flags;   /* 0xFF202E (bits 6..5) */
+    uint8_t dvs_status_flags;        /* 0xFF2040 (bits 7..6 = rec/arm) */
+    uint8_t dvs_dsp_ack_flags;       /* 0xFF2041 (b7 active, b5 wait play, b1 err, b0 EOF) */
+    uint8_t dvs_channel_state;       /* 0xFF2E9C (6..10 = playing CH1..CH5) */
+    uint8_t keyer_or_dvs_sel_ch;     /* 0xFF242F (0..4) */
+    uint8_t atas_active_and_tx_flags;/* 0xFF2054 (bits 7,5,4 = queued/active/TX; bit 6 idle selected) */
+    uint8_t wait_tuner_flags;        /* 0xFF2027 (bits 7..6) */
+    uint8_t scan_status_flags;       /* 0xFF2026 (bit 7) */
+    uint8_t swr_display_flags;       /* 0xFF2013 (bits 6,4 = PLL/Hi-SWR) */
+
+    /* Environment / test hooks */
+    uint8_t tx_bus_active;           /* non-zero if optional TX Bus (Quick Tune/Sweep) active */
+    uint8_t tx_band_allowed;         /* result of tx_band_check_update() */
+
+    /* Observable side-effect counters */
+    uint16_t dvs_play_calls;
+    uint8_t last_play_ch;
+    uint16_t dvs_stop_calls;
+    uint16_t oneshot_calls;
+    uint8_t last_oneshot_ch;
+    uint16_t confirm_beeps;
+    uint16_t error_beeps;
+} vmr_state_t;
+
+/* Stock 04-04 BEACON INTERVAL conversion (matches MAIN 0x02AC1A). */
+static inline uint16_t vmr_interval_seconds(uint8_t raw) {
+    if (raw == 0u) return 0u;
+    if (raw <= 240u) return (uint16_t)raw;
+    return (uint16_t)(240u + ((uint16_t)(raw - 240u) * 30u));
+}
+
+static inline void vmr_reset_ram(vmr_state_t *s) {
+    s->magic = VMR_MAGIC;
+    s->state = VMR_STATE_IDLE;
+    s->channel = 0u;
+    s->pending_press = 0u;
+    s->pending_ch = 0u;
+    s->snap_mode = 0u;
+    s->snap_enc1 = 0u;
+    s->snap_rx_hz = 0u;
+    s->repeats_remaining = 0u;
+    s->pending_key = 0u;
+    s->phase_ticks = 0u;
+    s->listen_secs = 0u;
+    s->listen_sub = 0u;
+    s->eof_seen = VMR_EOF_NONE;
+    s->arm_hold_mask = 0u;
+}
+
+static inline void vmr_ensure_init(vmr_state_t *s) {
+    if (s->magic != VMR_MAGIC) {
+        vmr_reset_ram(s);
+    }
+}
+
+static inline int vmr_common_guards_ok(const vmr_state_t *s) {
+    if (s->menu_beacon_interval == 0u) return 0;
+    if ((s->operating_mode & 0x0fu) >= 2u) return 0; /* LSB(0) / USB(1) only */
+    if ((s->ssb_mode_option_flags & 0x02u) == 0u) return 0; /* F-LIST PB must be ON */
+    if ((s->proc_eq_and_split_flags & 0x10u) != 0u) return 0; /* simplex only */
+    if ((s->panel_link_flags & 0x80u) == 0u) return 0; /* one frame retry (bit 4) isn't a disconnect */
+    if ((s->dsp_link_flags & 0x80u) == 0u) return 0;
+    if ((s->panel_test_mode_flags & 0x08u) != 0u) return 0;
+    if ((s->panel_special_mode_flags & 0x82u) != 0u) return 0;
+    if ((s->radio_mode_flags & 0x89u) != 0u) return 0;
+    if ((s->cw_edit_and_list_flags & 0x80u) != 0u) return 0;
+    if ((s->panel_list_screen_flags & 0x90u) != 0u) return 0;
+    if ((s->panel_popup_screen_flags & 0xf8u) != 0u) return 0;
+    if ((s->io_port2 & 0xdcu) != 0xdcu) return 0; /* Mic/DATA PTT, TX-REQ, CW key/paddle */
+    if ((s->cat_control_flags & 0x80u) != 0u) return 0;
+    if ((s->cw_spot_flags & 0x06u) != 0u) return 0;
+    if ((s->cw_mem_play_rec_flags & 0x60u) != 0u) return 0;
+    if ((s->dvs_status_flags & 0xc0u) != 0u) return 0;
+    if ((s->atas_active_and_tx_flags & 0xb0u) != 0u) return 0;
+    if ((s->wait_tuner_flags & 0xc0u) != 0u) return 0;
+    if ((s->scan_status_flags & 0x80u) != 0u) return 0;
+    if ((s->swr_display_flags & 0x50u) != 0u) return 0;
+    if (s->tx_rx_seq_state >= 10u) return 0;
+    if (s->tx_bus_active != 0u) return 0;
+    return 1;
+}
+
+static inline int vmr_can_start(const vmr_state_t *s) {
+    if (!vmr_common_guards_ok(s)) return 0;
+    if (s->tx_rx_seq_state != 0u) return 0;
+    if ((s->wait_display_flags & 0x80u) != 0u) return 0;
+    if ((s->io_phdr & 0x04u) != 0u) return 0;
+    if ((s->mox_flags & 0xf8u) != 0u) return 0;
+    if ((s->dvs_dsp_ack_flags & 0xe0u) != 0u) return 0;
+    if (!s->tx_band_allowed) return 0;
+    return 1;
+}
+
+/* Cancel armed repeat immediately; stop DVS only if owned by our channel. */
+static inline void vmr_abort(vmr_state_t *s) {
+    uint8_t owned_ch = s->channel;
+    uint8_t was_armed = (s->state != VMR_STATE_IDLE);
+    s->state = VMR_STATE_IDLE;
+    s->eof_seen = VMR_EOF_NONE;
+    s->phase_ticks = 0u;
+    s->listen_secs = 0u;
+    s->listen_sub = 0u;
+    s->repeats_remaining = 0u;
+    s->arm_hold_mask = 0u;
+    if (was_armed &&
+        (s->dvs_dsp_ack_flags & 0x80u) != 0u &&
+        s->dvs_channel_state == (uint8_t)(owned_ch + 6u)) {
+        /* Stock dvs_stop_and_clear only clears DVS state and mox_flags bit 4. */
+        s->dvs_stop_calls++;
+        s->dvs_channel_state = 0u;
+        s->mox_flags &= (uint8_t)~0x10u;
+        s->dvs_dsp_ack_flags = 0u;
+    }
+}
+
+static inline void vmr_trigger_dvs(vmr_state_t *s, uint8_t ch) {
+    s->eof_seen = VMR_EOF_NONE;
+    s->state = VMR_STATE_REQUEST_START;
+    s->phase_ticks = VMR_START_TIMEOUT_TICKS;
+    s->keyer_or_dvs_sel_ch = ch;
+    s->dvs_play_calls++;
+    s->last_play_ch = ch;
+    /* Stock dvs_channel_play_or_toggle(ch) sets active flags and DVS MOX bit 4. */
+    s->dvs_channel_state = (uint8_t)(ch + 6u);
+    s->dvs_dsp_ack_flags |= 0xa0u;
+    s->mox_flags |= 0x10u;
+}
+
+static inline int vmr_start_repeat(vmr_state_t *s, uint8_t ch, uint8_t key) {
+    vmr_ensure_init(s);
+    if (ch > 4u || s->state != VMR_STATE_IDLE || !vmr_can_start(s)) {
+        s->error_beeps++;
+        return 0;
+    }
+    s->channel = ch;
+    s->pending_key = key;
+    s->snap_mode = (uint8_t)(s->operating_mode & 0x0fu);
+    s->snap_enc1 = s->panel_enc1_raw;
+    s->snap_rx_hz = s->rx_hz;
+    s->repeats_remaining = VMR_MAX_REPEATS;
+    s->arm_hold_mask = (key == VMR_KEY_A) ? 0x04u : (key == VMR_KEY_B) ? 0x08u : 0x20u;
+    vmr_trigger_dvs(s, ch);
+    s->confirm_beeps++;
+    return 1;
+}
+
+/* Hook wrapper after stock dsp_rx_dvs_reply_handler (0x02046c). */
+static inline void vmr_on_dvs_reply(vmr_state_t *s) {
+    vmr_ensure_init(s);
+    if (s->state != VMR_STATE_REQUEST_START && s->state != VMR_STATE_PLAYING) {
+        return;
+    }
+    if ((s->dvs_dsp_ack_flags & 0x80u) == 0u ||
+        s->dvs_channel_state != (uint8_t)(s->channel + 6u)) {
+        return;
+    }
+    if ((s->dvs_dsp_ack_flags & 0x02u) != 0u) {
+        s->eof_seen = VMR_EOF_ERROR;
+    } else if ((s->dvs_dsp_ack_flags & 0x01u) != 0u) {
+        s->eof_seen = VMR_EOF_NORMAL;
+    }
+}
+
+/* Key Bus modal_key[6] callback (phases 0..5). Returns 1 if consumed. */
+static inline uint8_t vmr_modal_key(vmr_state_t *s, uint8_t key, uint8_t phase) {
+    vmr_ensure_init(s);
+    if (s->state != VMR_STATE_IDLE) {
+        if (phase == 0u || phase == 3u) {
+            uint8_t armed_key = s->pending_key;
+            vmr_abort(s);
+            if (key == VMR_KEY_MULTI || key == armed_key) {
+                s->key_event_flags |= 0x01u;
+                return 1u; /* MULTI or the arming soft key stops cleanly without re-triggering */
+            }
+        }
+        return 0u;
+    }
+
+    int sk_slot = (key == VMR_KEY_A) ? 0 : (key == VMR_KEY_B) ? 1 : (key == VMR_KEY_C) ? 2 : -1;
+    if (sk_slot < 0) {
+        if (phase == 0u) s->pending_press = 0u;
+        return 0u;
+    }
+
+    if (phase == 0u) {
+        s->pending_press = 0u;
+        /* If stock one-shot DVS playback is already active, pass through so press stops it immediately. */
+        if ((s->dvs_dsp_ack_flags & 0x80u) != 0u) return 0u;
+        if (s->panel_aux_popup_timer != 0u || s->softkey_focus_timer != 0u) return 0u;
+        if ((s->cw_edit_and_list_flags & 0x80u) != 0u) return 0u;
+        if ((s->dvs_status_flags & 0xc0u) != 0u) return 0u;
+        if ((s->operating_mode & 0x0fu) >= 2u) return 0u;
+
+        /* Operating screen soft key A/B/C assigned to CH1..CH5 (F-LIST stays 100% stock) */
+        if ((s->panel_popup_screen_flags & 0xf8u) != 0u) return 0u;
+        if ((s->panel_list_screen_flags & 0xd0u) != 0u) return 0u;
+        if ((s->radio_mode_flags & 0x89u) != 0u) return 0u;
+        if ((s->panel_test_mode_flags & 0x08u) != 0u) return 0u;
+        if ((s->panel_special_mode_flags & 0x82u) != 0u) return 0u;
+        if ((s->tuner_active_flags & 0x02u) != 0u) return 0u;
+        if ((s->vfo_temp_and_tx_flags & 0x40u) != 0u) return 0u;
+        uint8_t fid = s->soft_key_assignments[sk_slot];
+        if (fid < VMR_FLIST_CH1 || fid > VMR_FLIST_CH5) return 0u;
+        s->pending_press = 1u;
+        s->pending_key = key;
+        s->pending_ch = (uint8_t)(fid - VMR_FLIST_CH1);
+        return 1u;
+    }
+
+    if (phase == 1u && s->pending_press && key == s->pending_key) {
+        uint8_t ch = s->pending_ch;
+        s->pending_press = 0u;
+        s->oneshot_calls++;
+        s->last_oneshot_ch = ch;
+        return 1u;
+    }
+
+    if (phase == 2u && s->pending_press && key == s->pending_key) {
+        uint8_t ch = s->pending_ch;
+        s->pending_press = 0u;
+        s->key_event_flags |= 0x01u;
+        (void)vmr_start_repeat(s, ch, key);
+        return 1u;
+    }
+
+    if (phase == 5u && s->pending_press && key == s->pending_key) {
+        s->pending_press = 0u;
+        return 1u;
+    }
+
+    return 0u;
+}
+
+/* Key Bus turn[3] callback: cancel armed repeat on MULTI rotation, fall through. */
+static inline uint8_t vmr_turn(vmr_state_t *s) {
+    vmr_ensure_init(s);
+    if (s->state != VMR_STATE_IDLE) {
+        vmr_abort(s);
+    }
+    return 0u;
+}
+
+static inline int vmr_rx_restored(const vmr_state_t *s) {
+    return s->tx_rx_seq_state == 0u &&
+           (s->wait_display_flags & 0x80u) == 0u &&
+           (s->io_phdr & 0x04u) == 0u &&
+           (s->dvs_dsp_ack_flags & 0x80u) == 0u &&
+           (s->mox_flags & 0x10u) == 0u;
+}
+
+/* Lifecycle Bus slot 1 callback (INIT=0, TICK=1, CANCEL=2, CLEANUP=3). */
+static inline void vmr_lifecycle(vmr_state_t *s, uint8_t event) {
+    if (event == VMR_EVENT_INIT) {
+        vmr_reset_ram(s);
+        return;
+    }
+    vmr_ensure_init(s);
+    if (event == VMR_EVENT_CANCEL || event == VMR_EVENT_CLEANUP) {
+        if (s->state != VMR_STATE_IDLE) {
+            vmr_abort(s);
+        }
+        s->pending_press = 0u;
+        return;
+    }
+    if (event != VMR_EVENT_TICK || s->state == VMR_STATE_IDLE) {
+        return;
+    }
+
+    /* Continuous safety & context checks while armed. */
+    uint8_t k0 = s->debounced_key_matrix[0];
+    if (s->arm_hold_mask != 0u) {
+        if ((k0 & s->arm_hold_mask) == 0u) {
+            s->arm_hold_mask = 0u;
+        } else {
+            k0 &= (uint8_t)~s->arm_hold_mask;
+        }
+    }
+    if ((k0 | s->debounced_key_matrix[1] | s->debounced_key_matrix[2] | s->debounced_key_matrix[3]) != 0u) {
+        vmr_abort(s);
+        return;
+    }
+
+    if (!vmr_common_guards_ok(s) ||
+        (s->operating_mode & 0x0fu) != s->snap_mode ||
+        s->rx_hz != s->snap_rx_hz ||
+        s->panel_enc1_raw != s->snap_enc1 ||
+        (s->mox_flags & 0xe8u) != 0u ||
+        (s->state == VMR_STATE_LISTEN && (s->mox_flags & 0xf8u) != 0u)) {
+        vmr_abort(s);
+        return;
+    }
+
+    switch (s->state) {
+    case VMR_STATE_REQUEST_START:
+        if (s->eof_seen == VMR_EOF_ERROR) {
+            vmr_abort(s);
+            return;
+        }
+        if (s->eof_seen == VMR_EOF_NORMAL) {
+            s->eof_seen = VMR_EOF_NONE;
+            s->state = VMR_STATE_WAIT_RX;
+            s->phase_ticks = VMR_WAIT_RX_TIMEOUT_TICKS;
+            return;
+        }
+        if ((s->dvs_dsp_ack_flags & 0x80u) == 0u ||
+            s->dvs_channel_state != (uint8_t)(s->channel + 6u)) {
+            vmr_abort(s);
+            return;
+        }
+        if (s->tx_rx_seq_state == 3u && (s->wait_display_flags & 0x80u) != 0u) {
+            s->state = VMR_STATE_PLAYING;
+            s->phase_ticks = VMR_PLAY_TIMEOUT_TICKS;
+            return;
+        }
+        if (s->phase_ticks == 0u || --s->phase_ticks == 0u) {
+            vmr_abort(s);
+        }
+        return;
+
+    case VMR_STATE_PLAYING:
+        if (s->eof_seen == VMR_EOF_ERROR) {
+            vmr_abort(s);
+            return;
+        }
+        if (s->eof_seen == VMR_EOF_NORMAL) {
+            s->eof_seen = VMR_EOF_NONE;
+            s->state = VMR_STATE_WAIT_RX;
+            s->phase_ticks = VMR_WAIT_RX_TIMEOUT_TICKS;
+            return;
+        }
+        if ((s->dvs_dsp_ack_flags & 0x80u) == 0u ||
+            s->dvs_channel_state != (uint8_t)(s->channel + 6u)) {
+            /* Playback stopped without normal EOF (stop, timeout, or link reset). */
+            vmr_abort(s);
+            return;
+        }
+        if (s->phase_ticks == 0u || --s->phase_ticks == 0u) {
+            vmr_abort(s);
+        }
+        return;
+
+    case VMR_STATE_WAIT_RX:
+        if (vmr_rx_restored(s)) {
+            if (s->repeats_remaining == 0u) {
+                vmr_abort(s);
+                return;
+            }
+            uint16_t secs = vmr_interval_seconds(s->menu_beacon_interval);
+            if (secs == 0u) {
+                vmr_abort(s);
+                return;
+            }
+            s->state = VMR_STATE_LISTEN;
+            s->listen_secs = secs;
+            s->listen_sub = VMR_SUB_TICKS_PER_SEC;
+            return;
+        }
+        if (s->phase_ticks == 0u || --s->phase_ticks == 0u) {
+            vmr_abort(s);
+        }
+        return;
+
+    case VMR_STATE_LISTEN:
+        if ((s->dvs_dsp_ack_flags & 0x80u) != 0u || s->tx_rx_seq_state != 0u) {
+            vmr_abort(s);
+            return;
+        }
+        if (s->listen_sub > 0u) {
+            s->listen_sub--;
+        }
+        if (s->listen_sub == 0u) {
+            if (s->listen_secs > 0u) {
+                s->listen_secs--;
+            }
+            if (s->listen_secs == 0u) {
+                if (s->repeats_remaining == 0u || !vmr_can_start(s)) {
+                    vmr_abort(s);
+                    return;
+                }
+                s->repeats_remaining--;
+                vmr_trigger_dvs(s, s->channel);
+                return;
+            }
+            s->listen_sub = VMR_SUB_TICKS_PER_SEC;
+        }
+        return;
+
+    default:
+        vmr_abort(s);
+        return;
+    }
+}
+
+typedef struct {
+    uint32_t row0;
+    uint32_t row1;
+    uint32_t compact;
+} vmr_badge_t;
+
+/* Badge Bus slot 2 callback: RP1..RP5 over TX / 05s..99s / >99. */
+static inline vmr_badge_t vmr_badge(const vmr_state_t *s) {
+    vmr_badge_t out = { 0u, 0u, 0u };
+    if (s->magic != VMR_MAGIC || s->state == VMR_STATE_IDLE || s->channel > 4u) {
+        return out;
+    }
+    uint8_t ch_char = (uint8_t)('1' + s->channel);
+    out.row0 = (0xc0u << 24) | ((uint32_t)'R' << 16) | ((uint32_t)'P' << 8) | ch_char;
+    out.compact = out.row0;
+    if (s->state == VMR_STATE_LISTEN) {
+        uint16_t secs = s->listen_secs;
+        if (secs > 99u) {
+            out.row1 = (0xc0u << 24) | ((uint32_t)'>' << 16) | ((uint32_t)'9' << 8) | '9';
+        } else {
+            uint8_t tens = (uint8_t)('0' + (secs / 10u));
+            uint8_t ones = (uint8_t)('0' + (secs % 10u));
+            out.row1 = (0xc0u << 24) | ((uint32_t)tens << 16) | ((uint32_t)ones << 8) | 's';
+        }
+    } else {
+        out.row1 = (0xe0u << 24) | ((uint32_t)'T' << 16) | ((uint32_t)'X' << 8) | ' ';
+    }
+    return out;
+}
+
+#endif /* FT891_VOICE_REPEAT_H */

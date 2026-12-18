@@ -1,0 +1,841 @@
+; FT-891 MAIN 01-10: SSB Voice-Memory CQ Repeat (patches/voice-memory-repeat).
+;
+; Operator-attended SSB voice memory repeat using stock DVS playback and
+; TX/RX sequencing (no DSP audio changes, no FRAM writes, volatile state only):
+;   - On soft keys A/B/C assigned to CH1..CH5 (func IDs 25..29) on the clean
+;     operating screen (works on stock soft keys, softkey-pages P1/P2, and modekeys):
+;     * Short press stays stock one-shot playback (local if PB off, TX if PB on).
+;     * Long hold (~1 s) starts repeating that channel (requires SSB simplex,
+;       F-LIST PB on, and Menu 04-04 BEACON INTERVAL != OFF), waiting the full
+;       04-04 listening gap after each RX recovery, up to 5 repeats (6 plays).
+;   - F-LIST itself stays 100% stock (short/long MULTI and A/B/C programming).
+;   - Badge Bus slot 2 shows RP1..RP5 over TX (or countdown 05s..99s / >99).
+;   - Cancels immediately on any key press, MULTI turn, Mic/DATA PTT, TX-REQ,
+;     CW key, CAT TX, MOX, dial/frequency/mode/split/PB change, menu/list/popup,
+;     tuner/ATAS/TX-Bus/scan/fault, DSP/PANEL link drop, or empty/error slot.
+;   - On cancellation, stops DVS only if owned by this feature; never clears
+;     manual PTT, MOX, or CAT TX.
+;
+; Volatile MAIN RAM (0xFF9070..0xFF9086, 22 B):
+;   +0  uint16_t magic             (0x5652 'VR')
+;   +2  uint8_t  state             (0=IDLE, 1=REQ_START, 2=PLAYING, 3=WAIT_RX, 4=LISTEN)
+;   +3  uint8_t  channel           (0..4 = CH1..CH5)
+;   +4  uint8_t  pending_press     (0/1)
+;   +5  uint8_t  pending_ch        (0..4)
+;   +6  uint8_t  snap_mode         (operating_mode & 0x0f)
+;   +7  uint8_t  snap_enc1         (panel_enc1_raw)
+;   +8  uint32_t snap_rx_hz        (synth_rx_effective_hz)
+;   +12 uint8_t  repeats_remaining (5..0 repeats left after initial play)
+;   +13 uint8_t  pending_key       (key code: 2=A, 3=B, 5=C)
+;   +14 uint16_t phase_ticks       (start=250, play=2500, wait_rx=300)
+;   +16 uint16_t listen_secs       (1..690 s remaining)
+;   +18 uint8_t  listen_sub        (100..1 x 10 ms)
+;   +19 uint8_t  eof_seen          (0=none, 1=normal EOF, 2=error/empty)
+;   +20 uint8_t  arm_hold_mask     (debounced_key_matrix[0] bit for held arming key)
+;   +21 uint8_t  pad               (0)
+
+	.h8300sx
+	.section .text
+	.align 2
+
+	.equ VMR_MAGIC,                 0x5652
+	.equ VMR_STATE_IDLE,            0
+	.equ VMR_STATE_REQ_START,       1
+	.equ VMR_STATE_PLAYING,         2
+	.equ VMR_STATE_WAIT_RX,         3
+	.equ VMR_STATE_LISTEN,          4
+
+	.equ VMR_EOF_NONE,              0
+	.equ VMR_EOF_NORMAL,            1
+	.equ VMR_EOF_ERROR,             2
+
+	.equ VMR_START_TIMEOUT_TICKS,   250
+	.equ VMR_PLAY_TIMEOUT_TICKS,    2500
+	.equ VMR_WAIT_RX_TIMEOUT_TICKS, 300
+	.equ VMR_MAX_REPEATS,           5
+	.equ VMR_SUB_TICKS_PER_SEC,     100
+
+	.equ OFF_MAGIC,             0
+	.equ OFF_STATE,             2
+	.equ OFF_CHANNEL,           3
+	.equ OFF_PENDING_PRESS,     4
+	.equ OFF_PENDING_CH,        5
+	.equ OFF_SNAP_MODE,         6
+	.equ OFF_SNAP_ENC1,         7
+	.equ OFF_SNAP_RX_HZ,        8
+	.equ OFF_REPEATS_REM,       12
+	.equ OFF_PENDING_KEY,       13
+	.equ OFF_PHASE_TICKS,       14
+	.equ OFF_LISTEN_SECS,       16
+	.equ OFF_LISTEN_SUB,        18
+	.equ OFF_EOF_SEEN,          19
+	.equ OFF_ARM_HOLD_MASK,     20
+
+	.global _vmr_lifecycle
+	.global _vmr_modal_key
+	.global _vmr_turn
+	.global _vmr_badge
+	.global _vmr_dvs_reply_hook
+
+; ---------------------------------------------------------------------------
+; Helper: vmr_reset_ram / vmr_ensure_init
+;   Clobbers: er0, er1.
+; ---------------------------------------------------------------------------
+vmr_reset_ram:
+	mov.l	#vmr_ram, er1
+	sub.l	er0, er0
+	mov.l	er0, @(0:16, er1)
+	mov.l	er0, @(4:16, er1)
+	mov.l	er0, @(8:16, er1)
+	mov.l	er0, @(12:16, er1)
+	mov.l	er0, @(16:16, er1)
+	mov.w	r0, @(20:16, er1)
+	mov.w	#VMR_MAGIC, r0
+	mov.w	r0, @(OFF_MAGIC:16, er1)
+	rts
+
+vmr_ensure_init:
+	mov.w	@vmr_ram:24, r0
+	cmp.w	#VMR_MAGIC, r0
+	bne	vmr_reset_ram:8
+	rts
+
+; ---------------------------------------------------------------------------
+; Helper: vmr_interval_seconds
+;   Input:  r0l = menu_beacon_interval (0..255)
+;   Output: r0  = seconds (0, 1..240, or 270..690)
+;   Clobbers: er0, er1.
+; ---------------------------------------------------------------------------
+vmr_interval_seconds:
+	extu.w	r0
+	cmp.w	#0, r0
+	beq	.Lis_done:8
+	cmp.w	#240, r0
+	bls	.Lis_done:8
+	sub.w	#240, r0
+	mov.w	#30, r1
+	mulxu.w	r1, er0
+	add.w	#240, r0
+.Lis_done:
+	rts
+
+; ---------------------------------------------------------------------------
+; Helper: vmr_common_guards_ok
+;   Output: r0l = 1 if ok, 0 if blocked
+;   Clobbers: er0, er1.
+; ---------------------------------------------------------------------------
+vmr_common_guards_ok:
+	mov.b	@menu_beacon_interval:24, r0l
+	beq	.Lcg_no:16
+
+	mov.b	@operating_mode:24, r0l
+	and.b	#0x0f, r0l
+	cmp.b	#2, r0l
+	bhs	.Lcg_no:16
+
+	btst	#1, @ssb_mode_option_flags:24	; F-LIST PB (voice TX) must be ON
+	beq	.Lcg_no:16
+
+	mov.b	@proc_eq_and_split_flags:24, r0l
+	and.b	#0x10, r0l
+	bne	.Lcg_no:16
+
+	btst	#7, @panel_link_flags:24	; one frame retry (bit 4) isn't a disconnect
+	beq	.Lcg_no:16
+
+	btst	#7, @dsp_link_flags:24
+	beq	.Lcg_no:16
+
+	btst	#3, @panel_test_mode_flags:24
+	bne	.Lcg_no:16
+
+	mov.b	@panel_special_mode_flags:24, r0l
+	and.b	#0x82, r0l
+	bne	.Lcg_no:16
+
+	mov.b	@radio_mode_flags:24, r0l
+	and.b	#0x89, r0l
+	bne	.Lcg_no:16
+
+	btst	#7, @cw_edit_and_list_flags:24
+	bne	.Lcg_no:16
+
+	mov.b	@panel_list_screen_flags:24, r0l
+	and.b	#0x90, r0l
+	bne	.Lcg_no:16
+
+	mov.b	@panel_popup_screen_flags:24, r0l
+	and.b	#0xf8, r0l
+	bne	.Lcg_no:16
+
+	mov.b	@io_port2:24, r0l
+	and.b	#0xdc, r0l
+	cmp.b	#0xdc, r0l
+	bne	.Lcg_no:16
+
+	btst	#7, @cat_control_flags:24
+	bne	.Lcg_no:16
+
+	mov.b	@cw_spot_flags:24, r0l
+	and.b	#0x06, r0l
+	bne	.Lcg_no:16
+
+	mov.b	@cw_mem_play_rec_flags:24, r0l
+	and.b	#0x60, r0l
+	bne	.Lcg_no:16
+
+	mov.b	@dvs_status_flags:24, r0l
+	and.b	#0xc0, r0l
+	bne	.Lcg_no:16
+
+	; Bit 6 is Menu 16-15 = ATAS selected (idle); bits 7/5/4 are queued/active/TX.
+	mov.b	@atas_active_and_tx_flags:24, r0l
+	and.b	#0xb0, r0l
+	bne	.Lcg_no:16
+
+	mov.b	@wait_tuner_flags:24, r0l
+	and.b	#0xc0, r0l
+	bne	.Lcg_no:16
+
+	btst	#7, @scan_status_flags:24
+	bne	.Lcg_no:16
+
+	mov.b	@swr_display_flags:24, r0l
+	and.b	#0x50, r0l
+	bne	.Lcg_no:16
+
+	mov.b	@tx_rx_seq_state:24, r0l
+	cmp.b	#10, r0l
+	bhs	.Lcg_no:16
+
+	; Optional TX Bus check (Quick Tune / SWR Sweep).
+	mov.w	@tx_abi:24, r0
+	cmp.w	#0x5401, r0
+	bne	.Lcg_ok:8
+	mov.w	#0x0100, r0
+	jsr	@tx_call:24
+	mov.b	r0l, r0l
+	bne	.Lcg_no:8
+	mov.w	@tx_abi+2:24, r0
+	cmp.w	#0x5301, r0
+	bne	.Lcg_ok:8
+	mov.w	#0x0200, r0
+	jsr	@tx_call:24
+	mov.b	r0l, r0l
+	bne	.Lcg_no:8
+
+.Lcg_ok:
+	mov.b	#1, r0l
+	rts
+.Lcg_no:
+	sub.b	r0l, r0l
+	rts
+
+; ---------------------------------------------------------------------------
+; Helper: vmr_can_start
+;   Output: r0l = 1 if ok, 0 if blocked
+; ---------------------------------------------------------------------------
+vmr_can_start:
+	bsr	vmr_common_guards_ok:16
+	mov.b	r0l, r0l
+	beq	.Lcs_no:8
+
+	mov.b	@tx_rx_seq_state:24, r0l
+	bne	.Lcs_no:8
+	btst	#7, @wait_display_flags:24
+	bne	.Lcs_no:8
+	btst	#2, @io_phdr:24
+	bne	.Lcs_no:8
+	mov.b	@mox_flags:24, r0l
+	and.b	#0xf8, r0l
+	bne	.Lcs_no:8
+	mov.b	@dvs_dsp_ack_flags:24, r0l
+	and.b	#0xe0, r0l
+	bne	.Lcs_no:8
+
+	jsr	@tx_band_check_update:24
+	bcc	.Lcs_no:8
+	jsr	@vfo_load_rx:24
+	mov.b	#1, r0l
+	rts
+.Lcs_no:
+	sub.b	r0l, r0l
+	rts
+
+; ---------------------------------------------------------------------------
+; Helper: vmr_abort
+;   Disarms repeat first, then stops DVS only if owned by our channel.
+;   Clobbers: er0, er1, er2, er3.
+; ---------------------------------------------------------------------------
+vmr_abort:
+	mov.l	#vmr_ram, er1
+	mov.b	@(OFF_STATE:16, er1), r2l
+	mov.b	@(OFF_CHANNEL:16, er1), r2h
+	sub.b	r0l, r0l
+	mov.b	r0l, @(OFF_STATE:16, er1)
+	mov.b	r0l, @(OFF_EOF_SEEN:16, er1)
+	mov.b	r0l, @(OFF_LISTEN_SUB:16, er1)
+	mov.b	r0l, @(OFF_REPEATS_REM:16, er1)
+	mov.b	r0l, @(OFF_ARM_HOLD_MASK:16, er1)
+	sub.w	r0, r0
+	mov.w	r0, @(OFF_PHASE_TICKS:16, er1)
+	mov.w	r0, @(OFF_LISTEN_SECS:16, er1)
+
+	mov.b	r2l, r2l
+	beq	.Lab_done:8
+	btst	#7, @dvs_dsp_ack_flags:24
+	beq	.Lab_done:8
+	add.b	#6, r2h
+	mov.b	@dvs_channel_state:24, r0l
+	cmp.b	r2h, r0l
+	bne	.Lab_done:8
+	jsr	@dvs_stop_and_clear:24
+.Lab_done:
+	rts
+
+; ---------------------------------------------------------------------------
+; Helper: vmr_trigger_dvs
+;   Input: r3l = channel (0..4). Arms REQUEST_START and calls stock start once.
+; ---------------------------------------------------------------------------
+vmr_trigger_dvs:
+	mov.l	#vmr_ram, er1
+	sub.b	r0l, r0l
+	mov.b	r0l, @(OFF_EOF_SEEN:16, er1)
+	mov.b	#VMR_STATE_REQ_START, r0l
+	mov.b	r0l, @(OFF_STATE:16, er1)
+	mov.w	#VMR_START_TIMEOUT_TICKS, r0
+	mov.w	r0, @(OFF_PHASE_TICKS:16, er1)
+	mov.b	r3l, r0l
+	mov.b	r0l, @keyer_or_dvs_sel_ch:24
+	jsr	@dvs_channel_play_or_toggle:24
+	rts
+
+; ---------------------------------------------------------------------------
+; MAIN hook (0x0203FE, jsr): _vmr_dvs_reply_hook
+;   Wraps stock dsp_rx_dvs_reply_handler (0x02046C) to latch normal EOF (bit 0)
+;   or empty/error (bit 1) for our owned playback channel before mode_change_task
+;   clears dvs_dsp_ack_flags. Preserves all registers across the wrapper.
+; ---------------------------------------------------------------------------
+_vmr_dvs_reply_hook:
+	jsr	@dsp_rx_dvs_reply_handler:24
+	mov.l	er0, @-er7
+	mov.l	er1, @-er7
+	mov.l	#vmr_ram, er1
+	mov.w	@(OFF_MAGIC:16, er1), r0
+	cmp.w	#VMR_MAGIC, r0
+	bne	.Ldr_done:8
+	mov.b	@(OFF_STATE:16, er1), r0l
+	cmp.b	#VMR_STATE_REQ_START, r0l
+	beq	.Ldr_check:8
+	cmp.b	#VMR_STATE_PLAYING, r0l
+	bne	.Ldr_done:8
+.Ldr_check:
+	mov.b	@dvs_dsp_ack_flags:24, r0l
+	btst	#7, r0l
+	beq	.Ldr_done:8
+	mov.b	@(OFF_CHANNEL:16, er1), r0h
+	add.b	#6, r0h
+	mov.b	@dvs_channel_state:24, r1l
+	cmp.b	r0h, r1l
+	bne	.Ldr_done:8
+	btst	#1, r0l
+	bne	.Ldr_err:8
+	btst	#0, r0l
+	beq	.Ldr_done:8
+	mov.b	#VMR_EOF_NORMAL, r0h
+	mov.l	#vmr_ram, er1
+	mov.b	r0h, @(OFF_EOF_SEEN:16, er1)
+	bra	.Ldr_done:8
+.Ldr_err:
+	mov.b	#VMR_EOF_ERROR, r0h
+	mov.l	#vmr_ram, er1
+	mov.b	r0h, @(OFF_EOF_SEEN:16, er1)
+.Ldr_done:
+	mov.l	@er7+, er1
+	mov.l	@er7+, er0
+	rts
+
+; ---------------------------------------------------------------------------
+; Key Bus modal_key[6] (0x402B8): _vmr_modal_key
+;   Input: r0l = key (0..31), r0h = phase (0..5)
+;   Output: r0l = 1 consumed, 0 pass through. Preserves ER4..ER6.
+; ---------------------------------------------------------------------------
+_vmr_modal_key:
+	mov.l	er4, @-er7
+	mov.w	r0, r4			; r4l = key, r4h = phase
+	bsr	vmr_ensure_init:16
+
+	mov.l	#vmr_ram, er1
+	mov.b	@(OFF_STATE:16, er1), r0l
+	beq	.Lmk_idle:16
+
+	; Armed: any press (0) or chord (3) cancels immediately.
+	cmp.b	#0, r4h
+	beq	.Lmk_cancel:8
+	cmp.b	#3, r4h
+	bne	.Lmk_pass:16
+.Lmk_cancel:
+	bsr	vmr_abort:16
+	cmp.b	#0, r4l
+	beq	.Lmk_stop_consume:8
+	mov.l	#vmr_ram, er1
+	mov.b	@(OFF_PENDING_KEY:16, er1), r0l
+	cmp.b	r0l, r4l
+	bne	.Lmk_pass:16
+.Lmk_stop_consume:
+	bset	#0, @key_event_flags:24
+	jsr	@beep_key_click:24
+	bra	.Lmk_consumed:16
+
+.Lmk_idle:
+	; Check eligible soft keys on operating screen: 2 (A), 3 (B), 5 (C).
+	; F-LIST (including MULTI and A/B/C programming) stays 100% stock.
+	cmp.b	#2, r4l
+	beq	.Lmk_elig:8
+	cmp.b	#3, r4l
+	beq	.Lmk_elig:8
+	cmp.b	#5, r4l
+	beq	.Lmk_elig:8
+	cmp.b	#0, r4h
+	bne	.Lmk_pass:16
+	sub.b	r0l, r0l
+	mov.b	r0l, @(OFF_PENDING_PRESS:16, er1)
+	bra	.Lmk_pass:16
+
+.Lmk_elig:
+	cmp.b	#0, r4h
+	beq	.Lmk_press:8
+	cmp.b	#1, r4h
+	beq	.Lmk_short_rel:16
+	cmp.b	#2, r4h
+	beq	.Lmk_long_hold:16
+	cmp.b	#5, r4h
+	beq	.Lmk_final_rel:16
+	bra	.Lmk_pass:16
+
+.Lmk_press:
+	sub.b	r0l, r0l
+	mov.b	r0l, @(OFF_PENDING_PRESS:16, er1)
+	; If stock one-shot DVS playback is already active, pass through for instant stop.
+	btst	#7, @dvs_dsp_ack_flags:24
+	bne	.Lmk_pass:16
+	mov.w	@panel_aux_popup_timer:24, r0
+	bne	.Lmk_pass:16
+	mov.w	@softkey_focus_timer:24, r0
+	bne	.Lmk_pass:16
+	btst	#7, @cw_edit_and_list_flags:24
+	bne	.Lmk_pass:16
+	mov.b	@dvs_status_flags:24, r0l
+	and.b	#0xc0, r0l
+	bne	.Lmk_pass:16
+	mov.b	@operating_mode:24, r0l
+	and.b	#0x0f, r0l
+	cmp.b	#2, r0l			; LSB/USB only
+	bhs	.Lmk_pass:16
+
+	; Soft key A (2), B (3), or C (5) on clean operating screen assigned to CH1..CH5
+	mov.b	@panel_popup_screen_flags:24, r0l
+	and.b	#0xf8, r0l		; F-LIST/popups closed (keep F-LIST A/B/C assign stock!)
+	bne	.Lmk_pass:16
+	mov.b	@panel_list_screen_flags:24, r0l
+	and.b	#0xd0, r0l
+	bne	.Lmk_pass:16
+	mov.b	@radio_mode_flags:24, r0l
+	and.b	#0x89, r0l
+	bne	.Lmk_pass:16
+	btst	#3, @panel_test_mode_flags:24
+	bne	.Lmk_pass:16
+	mov.b	@panel_special_mode_flags:24, r0l
+	and.b	#0x82, r0l
+	bne	.Lmk_pass:16
+	btst	#1, @tuner_active_flags:24	; scope screen
+	bne	.Lmk_pass:16
+	btst	#6, @vfo_temp_and_tx_flags:24	; temp memory preview
+	bne	.Lmk_pass:16
+
+	; Map key code 2->0 (A), 3->1 (B), 5->2 (C)
+	mov.b	r4l, r0l
+	cmp.b	#5, r0l
+	bne	.Lmk_sk_ab:8
+	dec.b	r0l
+.Lmk_sk_ab:
+	add.b	#-2, r0l
+	extu.w	r0
+	extu.l	er0
+	mov.l	#soft_key_assignments, er2
+	add.l	er0, er2
+	mov.b	@er2, r0l
+
+	cmp.b	#25, r0l		; CH1
+	blo	.Lmk_pass:16
+	cmp.b	#29, r0l		; CH5
+	bhi	.Lmk_pass:16
+
+	add.b	#-25, r0l
+	mov.l	#vmr_ram, er1
+	mov.b	r0l, @(OFF_PENDING_CH:16, er1)
+	mov.b	r4l, @(OFF_PENDING_KEY:16, er1)
+	mov.b	#1, r0l
+	mov.b	r0l, @(OFF_PENDING_PRESS:16, er1)
+	bra	.Lmk_consumed:16
+
+.Lmk_short_rel:
+	mov.b	@(OFF_PENDING_PRESS:16, er1), r0l
+	beq	.Lmk_pass:16
+	mov.b	@(OFF_PENDING_KEY:16, er1), r0l
+	cmp.b	r4l, r0l
+	bne	.Lmk_pass:16
+	sub.b	r0l, r0l
+	mov.b	r0l, @(OFF_PENDING_PRESS:16, er1)
+	mov.b	@(OFF_PENDING_CH:16, er1), r0l
+	jsr	@memory_keyer_or_dvs_play_action:24
+	bra	.Lmk_consumed:16
+
+.Lmk_long_hold:
+	mov.b	@(OFF_PENDING_PRESS:16, er1), r0l
+	beq	.Lmk_pass:16
+	mov.b	@(OFF_PENDING_KEY:16, er1), r0l
+	cmp.b	r4l, r0l
+	bne	.Lmk_pass:16
+	sub.b	r0l, r0l
+	mov.b	r0l, @(OFF_PENDING_PRESS:16, er1)
+	bset	#0, @key_event_flags:24
+
+	bsr	vmr_can_start:16
+	mov.b	r0l, r0l
+	beq	.Lmk_refuse:16
+
+	mov.l	#vmr_ram, er1
+	mov.b	@(OFF_PENDING_CH:16, er1), r3l
+	mov.b	r3l, @(OFF_CHANNEL:16, er1)
+	mov.b	@operating_mode:24, r0l
+	and.b	#0x0f, r0l
+	mov.b	r0l, @(OFF_SNAP_MODE:16, er1)
+	mov.b	@panel_enc1_raw:24, r0l
+	mov.b	r0l, @(OFF_SNAP_ENC1:16, er1)
+	mov.l	@rx_hz:24, er0
+	mov.l	er0, @(OFF_SNAP_RX_HZ:16, er1)
+	mov.b	#VMR_MAX_REPEATS, r0l
+	mov.b	r0l, @(OFF_REPEATS_REM:16, er1)
+	; Record arming soft key bit in debounced_key_matrix[0] (A=2->0x04, B=3->0x08, C=5->0x20).
+	; Reload from vmr_ram because tx_band_check_update clobbers r4.
+	mov.b	@(OFF_PENDING_KEY:16, er1), r0h
+	mov.b	#0x04, r0l
+	cmp.b	#2, r0h
+	beq	.Lmk_arm_m:8
+	mov.b	#0x08, r0l
+	cmp.b	#3, r0h
+	beq	.Lmk_arm_m:8
+	mov.b	#0x20, r0l
+.Lmk_arm_m:
+	mov.b	r0l, @(OFF_ARM_HOLD_MASK:16, er1)
+
+	bsr	vmr_trigger_dvs:16
+	jsr	@beep_long_hold_confirm:24
+	bra	.Lmk_consumed:16
+
+.Lmk_refuse:
+	jsr	@beep_error_tone:24
+	bra	.Lmk_consumed:16
+
+.Lmk_final_rel:
+	mov.b	@(OFF_PENDING_PRESS:16, er1), r0l
+	beq	.Lmk_pass:16
+	mov.b	@(OFF_PENDING_KEY:16, er1), r0l
+	cmp.b	r4l, r0l
+	bne	.Lmk_pass:16
+	sub.b	r0l, r0l
+	mov.b	r0l, @(OFF_PENDING_PRESS:16, er1)
+	bra	.Lmk_consumed:16
+
+.Lmk_consumed:
+	mov.b	#1, r0l
+	mov.l	@er7+, er4
+	rts
+.Lmk_pass:
+	sub.b	r0l, r0l
+	mov.l	@er7+, er4
+	rts
+
+; ---------------------------------------------------------------------------
+; Key Bus turn[3] (0x402CC): _vmr_turn
+;   Cancels armed repeat on MULTI turn and falls through to stock (r0l = 0).
+; ---------------------------------------------------------------------------
+_vmr_turn:
+	bsr	vmr_ensure_init:16
+	mov.l	#vmr_ram, er1
+	mov.b	@(OFF_STATE:16, er1), r0l
+	beq	.Ltn_done:8
+	bsr	vmr_abort:16
+.Ltn_done:
+	sub.b	r0l, r0l
+	rts
+
+; ---------------------------------------------------------------------------
+; Lifecycle Bus slot 1 (0x48204): _vmr_lifecycle
+;   Input: r0l = event (0=INIT, 1=TICK, 2=CANCEL, 3=CLEANUP), r0h = reason.
+;   Preserves ER4..ER6.
+; ---------------------------------------------------------------------------
+_vmr_lifecycle:
+	cmp.b	#0, r0l
+	beq	vmr_reset_ram:16
+	mov.l	er4, @-er7
+	mov.b	r0l, r4l
+	bsr	vmr_ensure_init:16
+
+	cmp.b	#2, r4l
+	bhs	.Llc_cancel:16		; CANCEL (2) or CLEANUP (3)
+	cmp.b	#1, r4l
+	bne	.Llc_ret:16
+
+	mov.l	#vmr_ram, er1
+	mov.b	@(OFF_STATE:16, er1), r4h
+	beq	.Llc_ret:16
+
+	; Continuous safety and operating-context guards while armed.
+	bsr	vmr_common_guards_ok:16
+	mov.b	r0l, r0l
+	beq	.Llc_abort:16
+
+	mov.l	#vmr_ram, er1
+	mov.b	@operating_mode:24, r0l
+	and.b	#0x0f, r0l
+	mov.b	@(OFF_SNAP_MODE:16, er1), r0h
+	cmp.b	r0h, r0l
+	bne	.Llc_abort:16
+
+	mov.l	@rx_hz:24, er0
+	mov.l	@(OFF_SNAP_RX_HZ:16, er1), er2
+	cmp.l	er2, er0
+	bne	.Llc_abort:16
+
+	mov.b	@panel_enc1_raw:24, r0l
+	mov.b	@(OFF_SNAP_ENC1:16, er1), r0h
+	cmp.b	r0h, r0l
+	bne	.Llc_abort:16
+
+	; Cancel on any debounced front-panel/mic key press, even if an earlier
+	; modal_key[0..5] handler (e.g. softkey-pages Menu/MODS binding) consumed it.
+	mov.b	@debounced_key_matrix:24, r0l
+	mov.b	@(OFF_ARM_HOLD_MASK:16, er1), r2l
+	beq	.Llc_key_or:8
+	mov.b	r0l, r0h
+	and.b	r2l, r0h
+	bne	.Llc_key_mask:8
+	sub.b	r2l, r2l
+	mov.b	r2l, @(OFF_ARM_HOLD_MASK:16, er1)
+	bra	.Llc_key_or:8
+.Llc_key_mask:
+	not.b	r2l
+	and.b	r2l, r0l
+.Llc_key_or:
+	mov.b	@debounced_key_matrix+1:24, r2l
+	or.b	r2l, r0l
+	mov.b	@debounced_key_matrix+2:24, r2l
+	or.b	r2l, r0l
+	mov.b	@debounced_key_matrix+3:24, r2l
+	or.b	r2l, r0l
+	bne	.Llc_abort:16
+
+	mov.b	@mox_flags:24, r0l
+	and.b	#0xe8, r0l
+	bne	.Llc_abort:16
+	cmp.b	#VMR_STATE_LISTEN, r4h
+	bne	.Llc_disp:16
+	btst	#4, @mox_flags:24
+	bne	.Llc_abort:16
+
+.Llc_disp:
+	; State dispatch (r4h = state 1..4)
+	cmp.b	#VMR_STATE_REQ_START, r4h
+	beq	.Lst_req_start:16
+	cmp.b	#VMR_STATE_PLAYING, r4h
+	beq	.Lst_playing:16
+	cmp.b	#VMR_STATE_WAIT_RX, r4h
+	beq	.Lst_wait_rx:16
+	cmp.b	#VMR_STATE_LISTEN, r4h
+	beq	.Lst_listen:16
+	bra	.Llc_abort:16
+
+.Llc_cancel:
+	mov.l	#vmr_ram, er1
+	sub.b	r0l, r0l
+	mov.b	r0l, @(OFF_PENDING_PRESS:16, er1)
+.Llc_abort:
+	bsr	vmr_abort:16
+.Llc_ret:
+	mov.l	@er7+, er4
+	rts
+
+.Lst_req_start:
+	mov.b	@(OFF_EOF_SEEN:16, er1), r0l
+	cmp.b	#VMR_EOF_ERROR, r0l
+	beq	.Llc_abort:16
+	cmp.b	#VMR_EOF_NORMAL, r0l
+	beq	.Lto_wait_rx:16
+	btst	#7, @dvs_dsp_ack_flags:24
+	beq	.Llc_abort:16
+	mov.b	@(OFF_CHANNEL:16, er1), r0h
+	add.b	#6, r0h
+	mov.b	@dvs_channel_state:24, r0l
+	cmp.b	r0h, r0l
+	bne	.Llc_abort:16
+	mov.b	@tx_rx_seq_state:24, r0l
+	cmp.b	#3, r0l
+	bne	.Lst_phase_dec:16
+	btst	#7, @wait_display_flags:24
+	beq	.Lst_phase_dec:16
+	mov.b	#VMR_STATE_PLAYING, r0l
+	mov.b	r0l, @(OFF_STATE:16, er1)
+	mov.w	#VMR_PLAY_TIMEOUT_TICKS, r0
+	mov.w	r0, @(OFF_PHASE_TICKS:16, er1)
+	bra	.Llc_ret:16
+
+.Lst_playing:
+	mov.b	@(OFF_EOF_SEEN:16, er1), r0l
+	cmp.b	#VMR_EOF_ERROR, r0l
+	beq	.Llc_abort:16
+	cmp.b	#VMR_EOF_NORMAL, r0l
+	beq	.Lto_wait_rx:16
+	btst	#7, @dvs_dsp_ack_flags:24
+	beq	.Llc_abort:16
+	mov.b	@(OFF_CHANNEL:16, er1), r0h
+	add.b	#6, r0h
+	mov.b	@dvs_channel_state:24, r0l
+	cmp.b	r0h, r0l
+	bne	.Llc_abort:16
+	bra	.Lst_phase_dec:16
+
+.Lto_wait_rx:
+	sub.b	r0l, r0l
+	mov.b	r0l, @(OFF_EOF_SEEN:16, er1)
+	mov.b	#VMR_STATE_WAIT_RX, r0l
+	mov.b	r0l, @(OFF_STATE:16, er1)
+	mov.w	#VMR_WAIT_RX_TIMEOUT_TICKS, r0
+	mov.w	r0, @(OFF_PHASE_TICKS:16, er1)
+	bra	.Llc_ret:16
+
+.Lst_wait_rx:
+	mov.b	@tx_rx_seq_state:24, r0l
+	bne	.Lst_phase_dec:16
+	btst	#7, @wait_display_flags:24
+	bne	.Lst_phase_dec:16
+	btst	#2, @io_phdr:24
+	bne	.Lst_phase_dec:16
+	btst	#7, @dvs_dsp_ack_flags:24
+	bne	.Lst_phase_dec:16
+	btst	#4, @mox_flags:24
+	bne	.Lst_phase_dec:16
+
+	mov.b	@(OFF_REPEATS_REM:16, er1), r0l
+	beq	.Llc_abort:16		; completed all 5 repeats -> stop cleanly
+
+	mov.b	@menu_beacon_interval:24, r0l
+	bsr	vmr_interval_seconds:16
+	cmp.w	#0, r0
+	beq	.Llc_abort:16
+	mov.l	#vmr_ram, er1
+	mov.w	r0, @(OFF_LISTEN_SECS:16, er1)
+	mov.b	#VMR_SUB_TICKS_PER_SEC, r0l
+	mov.b	r0l, @(OFF_LISTEN_SUB:16, er1)
+	mov.b	#VMR_STATE_LISTEN, r0l
+	mov.b	r0l, @(OFF_STATE:16, er1)
+	bra	.Llc_ret:16
+
+.Lst_phase_dec:
+	mov.w	@(OFF_PHASE_TICKS:16, er1), r0
+	beq	.Llc_abort:16
+	dec.w	#1, r0
+	mov.w	r0, @(OFF_PHASE_TICKS:16, er1)
+	beq	.Llc_abort:16
+	bra	.Llc_ret:16
+
+.Lst_listen:
+	btst	#7, @dvs_dsp_ack_flags:24
+	bne	.Llc_abort:16
+	mov.b	@tx_rx_seq_state:24, r0l
+	bne	.Llc_abort:16
+	mov.b	@(OFF_LISTEN_SUB:16, er1), r0l
+	beq	.Lls_sec:8
+	dec.b	r0l
+	mov.b	r0l, @(OFF_LISTEN_SUB:16, er1)
+	bne	.Llc_ret:16
+.Lls_sec:
+	mov.w	@(OFF_LISTEN_SECS:16, er1), r0
+	beq	.Lls_fire:8
+	dec.w	#1, r0
+	mov.w	r0, @(OFF_LISTEN_SECS:16, er1)
+	beq	.Lls_fire:8
+	mov.b	#VMR_SUB_TICKS_PER_SEC, r0l
+	mov.b	r0l, @(OFF_LISTEN_SUB:16, er1)
+	bra	.Llc_ret:16
+.Lls_fire:
+	mov.b	@(OFF_REPEATS_REM:16, er1), r0l
+	beq	.Llc_abort:16
+	bsr	vmr_can_start:16
+	mov.b	r0l, r0l
+	beq	.Llc_abort:16
+	mov.l	#vmr_ram, er1
+	mov.b	@(OFF_REPEATS_REM:16, er1), r0l
+	dec.b	r0l
+	mov.b	r0l, @(OFF_REPEATS_REM:16, er1)
+	mov.b	@(OFF_CHANNEL:16, er1), r3l
+	bsr	vmr_trigger_dvs:16
+	bra	.Llc_ret:16
+
+; ---------------------------------------------------------------------------
+; Badge Bus slot 2 (0x4D008): _vmr_badge
+;   Output: ER0 = row0 (RP1..RP5 or 0), ER1 = row1 (TX  / 05s..99s / >99),
+;           ER2 = compact fallback (RP1..RP5). Preserves ER4..ER7.
+; ---------------------------------------------------------------------------
+_vmr_badge:
+	mov.l	#vmr_ram, er3
+	mov.w	@(OFF_MAGIC:16, er3), r0
+	cmp.w	#VMR_MAGIC, r0
+	bne	.Lbd_none:8
+	mov.b	@(OFF_STATE:16, er3), r0l
+	beq	.Lbd_none:8
+	mov.b	@(OFF_CHANNEL:16, er3), r1l
+	cmp.b	#5, r1l
+	bhs	.Lbd_none:8
+
+	; row0 = 0xC0525031 + channel ('RP1'..'RP5')
+	mov.l	#0xc0525031, er2
+	extu.w	r1
+	extu.l	er1
+	add.l	er1, er2
+
+	cmp.b	#VMR_STATE_LISTEN, r0l
+	bne	.Lbd_tx:8
+
+	mov.w	@(OFF_LISTEN_SECS:16, er3), r0
+	cmp.w	#99, r0
+	bhi	.Lbd_gt99:8
+	mov.b	#10, r1l
+	divxu.b	r1l, r0			; r0l = tens (0..9), r0h = ones (0..9)
+	add.b	#'0', r0l
+	add.b	#'0', r0h
+	; Build big-endian 0xC0 <tens> <ones> 's' in er1
+	mov.b	#0xc0, r1h
+	mov.b	r0l, r1l		; r1 = 0xC0 <tens>
+	mov.w	r1, e1
+	mov.b	r0h, r1h
+	mov.b	#'s', r1l		; er1 = 0xC0 <tens> <ones> 's'
+	mov.l	er2, er0
+	rts
+
+.Lbd_gt99:
+	mov.l	#0xc03e3939, er1	; '>99'
+	mov.l	er2, er0
+	rts
+
+.Lbd_tx:
+	mov.l	#0xe0545820, er1	; 'TX ' (2-char + trailing space flag 0xE0)
+	mov.l	er2, er0
+	rts
+
+.Lbd_none:
+	sub.l	er0, er0
+	sub.l	er1, er1
+	sub.l	er2, er2
+	rts

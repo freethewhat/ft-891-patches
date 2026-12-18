@@ -1,0 +1,333 @@
+#include <assert.h>
+#include <stdio.h>
+#include "voice_repeat.h"
+
+static vmr_state_t idle_ssb_radio(void) {
+    vmr_state_t s = {0};
+    s.menu_beacon_interval = 5u; /* 5 s */
+    s.operating_mode = 1u;       /* USB */
+    s.ssb_mode_option_flags = 0x02u; /* F-LIST PB (voice TX) enabled */
+    s.rx_hz = 14250000u;
+    s.panel_link_flags = 0x80u;
+    s.dsp_link_flags = 0x80u;
+    s.io_port2 = 0xffu;          /* all active-low PTT/CW pins idle */
+    s.tx_band_allowed = 1u;
+    vmr_lifecycle(&s, VMR_EVENT_INIT);
+    return s;
+}
+
+static void arm_from_softkey(vmr_state_t *s, uint8_t ch) {
+    s->soft_key_assignments[0] = (uint8_t)(VMR_FLIST_CH1 + ch);
+    assert(vmr_modal_key(s, VMR_KEY_A, 0u) == 1u);
+    assert(vmr_modal_key(s, VMR_KEY_A, 2u) == 1u);
+}
+
+static void complete_one_cycle(vmr_state_t *s, uint16_t play_ticks, uint16_t rx_teardown_ticks) {
+    /* Confirm TX */
+    s->tx_rx_seq_state = 3u;
+    s->wait_display_flags = 0x80u;
+    s->io_phdr = 0x04u;
+    vmr_lifecycle(s, VMR_EVENT_TICK);
+    assert(s->state == VMR_STATE_PLAYING);
+
+    for (uint16_t i = 0; i < play_ticks; ++i) {
+        vmr_lifecycle(s, VMR_EVENT_TICK);
+        assert(s->state == VMR_STATE_PLAYING);
+    }
+
+    /* DSP 0xC7 normal EOF (bit 0) -> stock mode_change_task clears DVS flags */
+    s->dvs_dsp_ack_flags |= 0x01u;
+    vmr_on_dvs_reply(s);
+    s->dvs_dsp_ack_flags = 0u;
+    s->dvs_channel_state = 0u;
+    s->mox_flags &= (uint8_t)~0x10u;
+
+    vmr_lifecycle(s, VMR_EVENT_TICK);
+    assert(s->state == VMR_STATE_WAIT_RX);
+
+    /* Teardown still in progress -> must NOT enter LISTEN yet */
+    for (uint16_t i = 0; i < rx_teardown_ticks; ++i) {
+        vmr_lifecycle(s, VMR_EVENT_TICK);
+        assert(s->state == VMR_STATE_WAIT_RX);
+    }
+
+    /* RX restored */
+    s->tx_rx_seq_state = 0u;
+    s->wait_display_flags = 0u;
+    s->io_phdr = 0u;
+    vmr_lifecycle(s, VMR_EVENT_TICK);
+    assert(s->state == VMR_STATE_LISTEN);
+}
+
+int main(void) {
+    /* 1. Stock 04-04 BEACON INTERVAL encoding across all 256 values */
+    assert(vmr_interval_seconds(0u) == 0u);
+    assert(vmr_interval_seconds(1u) == 1u);
+    assert(vmr_interval_seconds(5u) == 5u);
+    assert(vmr_interval_seconds(240u) == 240u);
+    assert(vmr_interval_seconds(241u) == 270u);
+    assert(vmr_interval_seconds(255u) == 690u);
+
+    /* 2. Cold boot / warm restart never armed */
+    {
+        vmr_state_t s = idle_ssb_radio();
+        assert(s.state == VMR_STATE_IDLE);
+        assert(vmr_badge(&s).row0 == 0u);
+        s.magic = 0x1234u;
+        s.state = VMR_STATE_LISTEN;
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_IDLE && s.magic == VMR_MAGIC);
+    }
+
+    /* 3. F-LIST stays 100% stock: MULTI and A/B/C inside F-LIST always pass through */
+    {
+        vmr_state_t s = idle_ssb_radio();
+        s.panel_popup_screen_flags = 0x80u;
+        s.soft_key_assignments[0] = VMR_FLIST_CH1;
+        assert(vmr_modal_key(&s, VMR_KEY_MULTI, 0u) == 0u);
+        assert(vmr_modal_key(&s, VMR_KEY_MULTI, 1u) == 0u);
+        assert(vmr_modal_key(&s, VMR_KEY_MULTI, 2u) == 0u);
+        assert(vmr_modal_key(&s, VMR_KEY_A, 0u) == 0u);
+        assert(vmr_modal_key(&s, VMR_KEY_A, 2u) == 0u);
+        assert(s.state == VMR_STATE_IDLE);
+    }
+
+    /* 4. Three full cycles at 5 s interval: full RX gap starts only after RX restored */
+    {
+        vmr_state_t s = idle_ssb_radio();
+        arm_from_softkey(&s, 2u); /* CH3 */
+        assert(s.state == VMR_STATE_REQUEST_START);
+        assert(s.dvs_play_calls == 1u && s.last_play_ch == 2u);
+        assert(s.confirm_beeps == 1u);
+
+        vmr_badge_t b = vmr_badge(&s);
+        assert(b.row0 == 0xc0525033u && b.row1 == 0xe0545820u); /* RP3 / TX  */
+
+        for (unsigned cycle = 0; cycle < 3; ++cycle) {
+            complete_one_cycle(&s, 100u, 15u);
+            assert(s.listen_secs == 5u && s.listen_sub == 100u);
+            b = vmr_badge(&s);
+            assert(b.row0 == 0xc0525033u && b.row1 == 0xc0303573u); /* RP3 / 05s */
+
+            for (unsigned tick = 0; tick < 499u; ++tick) {
+                vmr_lifecycle(&s, VMR_EVENT_TICK);
+                assert(s.state == VMR_STATE_LISTEN);
+            }
+            /* 500th tick triggers next cycle */
+            vmr_lifecycle(&s, VMR_EVENT_TICK);
+            assert(s.state == VMR_STATE_REQUEST_START);
+            assert(s.dvs_play_calls == (uint16_t)(cycle + 2u));
+            assert(s.last_play_ch == 2u);
+        }
+
+        /* Pressing MULTI cancels cleanly and stops DVS */
+        assert(vmr_modal_key(&s, 0u, 0u) == 1u);
+        assert(s.state == VMR_STATE_IDLE);
+        assert(s.dvs_stop_calls == 1u);
+        assert((s.mox_flags & 0x10u) == 0u);
+    }
+
+    /* 5. Idle ATAS selection (0xFF2054 bit 6) is allowed; active ATAS (0xB0) blocks */
+    {
+        vmr_state_t s = idle_ssb_radio();
+        s.atas_active_and_tx_flags = 0x40u;
+        arm_from_softkey(&s, 0u);
+        assert(s.state == VMR_STATE_REQUEST_START);
+        s.atas_active_and_tx_flags = 0xc0u; /* queued ATAS start */
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_IDLE);
+    }
+
+    /* 6. Refusal conditions on initial start */
+    {
+        vmr_state_t base = idle_ssb_radio();
+        /* OFF interval */
+        vmr_state_t s = base; s.menu_beacon_interval = 0u;
+        arm_from_softkey(&s, 0u); assert(s.state == VMR_STATE_IDLE && s.error_beeps == 1u);
+        /* F-LIST PB off (local monitor only, no TX) */
+        s = base; s.ssb_mode_option_flags = 0x00u;
+        arm_from_softkey(&s, 0u); assert(s.state == VMR_STATE_IDLE && s.error_beeps == 1u);
+        /* SPLIT */
+        s = base; s.proc_eq_and_split_flags = 0x10u;
+        arm_from_softkey(&s, 0u); assert(s.state == VMR_STATE_IDLE && s.error_beeps == 1u);
+        /* Out of TX band */
+        s = base; s.tx_band_allowed = 0u;
+        arm_from_softkey(&s, 0u); assert(s.state == VMR_STATE_IDLE && s.error_beeps == 1u);
+        /* CW mode -> soft key A passes straight through to stock */
+        s = base; s.operating_mode = 2u; s.soft_key_assignments[0] = VMR_FLIST_CH1;
+        assert(vmr_modal_key(&s, VMR_KEY_A, 0u) == 0u);
+        /* Recording armed -> passes through to stock */
+        s = base; s.dvs_status_flags = 0x40u; s.soft_key_assignments[0] = VMR_FLIST_CH1;
+        assert(vmr_modal_key(&s, VMR_KEY_A, 0u) == 0u);
+    }
+
+    /* 7. Manual Mic PTT during PLAYING and during LISTEN cancels without clobbering PTT */
+    {
+        vmr_state_t s = idle_ssb_radio();
+        arm_from_softkey(&s, 0u);
+        s.tx_rx_seq_state = 3u; s.wait_display_flags = 0x80u;
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_PLAYING);
+        s.io_port2 &= (uint8_t)~0x80u; /* Mic PTT low */
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_IDLE);
+        assert(s.dvs_stop_calls == 1u);
+        assert((s.io_port2 & 0x80u) == 0u); /* PTT untouched */
+
+        /* Also during LISTEN (no stray dvs_stop_and_clear when DVS is idle) */
+        s = idle_ssb_radio();
+        arm_from_softkey(&s, 0u);
+        complete_one_cycle(&s, 10u, 2u);
+        assert(s.state == VMR_STATE_LISTEN);
+        s.io_port2 &= (uint8_t)~0x80u;
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_IDLE);
+        assert(s.dvs_stop_calls == 0u);
+    }
+
+    /* 8. Empty slot (0xC7 ch|0x40 -> bit 1), wrong channel notification, timeout, faults, session cap */
+    {
+        /* Empty slot */
+        vmr_state_t s = idle_ssb_radio();
+        arm_from_softkey(&s, 1u);
+        s.dvs_dsp_ack_flags |= 0x02u;
+        vmr_on_dvs_reply(&s);
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_IDLE);
+
+        /* Wrong channel notification ignored */
+        s = idle_ssb_radio();
+        arm_from_softkey(&s, 1u);
+        s.dvs_channel_state = 6u; /* CH1, not our CH2 (7) */
+        s.dvs_dsp_ack_flags |= 0x01u;
+        vmr_on_dvs_reply(&s);
+        assert(s.eof_seen == VMR_EOF_NONE);
+
+        /* Start timeout */
+        s = idle_ssb_radio();
+        arm_from_softkey(&s, 0u);
+        for (uint16_t i = 0; i < VMR_START_TIMEOUT_TICKS; ++i) {
+            vmr_lifecycle(&s, VMR_EVENT_TICK);
+        }
+        assert(s.state == VMR_STATE_IDLE && s.dvs_stop_calls == 1u);
+
+        /* Context drift: VFO dial, frequency, mode, MULTI turn, DSP link drop */
+        s = idle_ssb_radio(); arm_from_softkey(&s, 0u); s.panel_enc1_raw++; vmr_lifecycle(&s, VMR_EVENT_TICK); assert(s.state == VMR_STATE_IDLE);
+        s = idle_ssb_radio(); arm_from_softkey(&s, 0u); s.rx_hz += 100u; vmr_lifecycle(&s, VMR_EVENT_TICK); assert(s.state == VMR_STATE_IDLE);
+        s = idle_ssb_radio(); arm_from_softkey(&s, 0u); s.operating_mode = 0u; vmr_lifecycle(&s, VMR_EVENT_TICK); assert(s.state == VMR_STATE_IDLE);
+        s = idle_ssb_radio(); arm_from_softkey(&s, 0u); vmr_turn(&s); assert(s.state == VMR_STATE_IDLE);
+        s = idle_ssb_radio(); arm_from_softkey(&s, 0u); s.dsp_link_flags = 0u; vmr_lifecycle(&s, VMR_EVENT_TICK); assert(s.state == VMR_STATE_IDLE);
+
+        /* Repeat-count cap: 1 initial + 5 repeats = 6 full-length 20 s plays at 30 s gap (>250 s total) */
+        s = idle_ssb_radio();
+        s.menu_beacon_interval = 240u; /* >99 badge check too */
+        arm_from_softkey(&s, 4u);
+        complete_one_cycle(&s, 2000u, 1u); /* full 20 s slot */
+        assert(vmr_badge(&s).row1 == 0xc03e3939u); /* >99 */
+
+        s = idle_ssb_radio();
+        s.menu_beacon_interval = 30u; /* 30 s listen gap -> 5 full 20 s repeats = 270 s total */
+        arm_from_softkey(&s, 0u);
+        assert(s.repeats_remaining == VMR_MAX_REPEATS);
+        for (unsigned r = 0; r < VMR_MAX_REPEATS; ++r) {
+            complete_one_cycle(&s, 2000u, 5u);
+            assert(s.state == VMR_STATE_LISTEN);
+            for (unsigned t = 0; t < 3000u; ++t) {
+                vmr_lifecycle(&s, VMR_EVENT_TICK);
+            }
+            assert(s.state == VMR_STATE_REQUEST_START);
+        }
+        assert(s.dvs_play_calls == (uint16_t)(1u + VMR_MAX_REPEATS));
+        assert(s.repeats_remaining == 0u);
+        /* Final play completes and RX recovers -> auto-disarms straight to IDLE (no trailing listen) */
+        s.tx_rx_seq_state = 3u; s.wait_display_flags = 0x80u; s.io_phdr = 0x04u;
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_PLAYING);
+        s.dvs_dsp_ack_flags |= 0x01u; vmr_on_dvs_reply(&s);
+        s.dvs_dsp_ack_flags = 0u; s.dvs_channel_state = 0u; s.mox_flags &= (uint8_t)~0x10u;
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_WAIT_RX);
+        s.tx_rx_seq_state = 0u; s.wait_display_flags = 0u; s.io_phdr = 0u;
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_IDLE);
+        assert(s.dvs_play_calls == (uint16_t)(1u + VMR_MAX_REPEATS));
+    }
+
+    /* 9. Elecraft-style soft keys A/B/C assigned to CH1..CH5: short=once, long=repeat, tap=stop */
+    {
+        const uint8_t sk_keys[3] = { VMR_KEY_A, VMR_KEY_B, VMR_KEY_C };
+        for (int slot = 0; slot < 3; ++slot) {
+            vmr_state_t s = idle_ssb_radio();
+            s.soft_key_assignments[slot] = (uint8_t)(VMR_FLIST_CH1 + slot);
+
+            /* Short tap -> stock one-shot */
+            assert(vmr_modal_key(&s, sk_keys[slot], 0u) == 1u);
+            assert(s.dvs_play_calls == 0u && s.oneshot_calls == 0u);
+            assert(vmr_modal_key(&s, sk_keys[slot], 1u) == 1u);
+            assert(s.oneshot_calls == 1u && s.last_oneshot_ch == (uint8_t)slot);
+            assert(s.state == VMR_STATE_IDLE);
+
+            /* Long hold -> arms repeat */
+            assert(vmr_modal_key(&s, sk_keys[slot], 0u) == 1u);
+            assert(vmr_modal_key(&s, sk_keys[slot], 2u) == 1u);
+            assert(s.state == VMR_STATE_REQUEST_START);
+            assert(s.dvs_play_calls == 1u && s.last_play_ch == (uint8_t)slot);
+
+            /* Tapping the same soft key stops cleanly without firing one-shot */
+            assert(vmr_modal_key(&s, sk_keys[slot], 0u) == 1u);
+            assert(s.state == VMR_STATE_IDLE && s.dvs_stop_calls == 1u);
+            assert(s.oneshot_calls == 1u);
+
+            /* While F-LIST is open, A/B/C must pass through (keep soft-key assignment stock!) */
+            s.panel_popup_screen_flags = 0x80u;
+            assert(vmr_modal_key(&s, sk_keys[slot], 0u) == 0u);
+
+            /* While a stock one-shot is already playing, A/B/C passes through for instant stop */
+            s.panel_popup_screen_flags = 0x00u;
+            s.dvs_dsp_ack_flags = 0x80u;
+            assert(vmr_modal_key(&s, sk_keys[slot], 0u) == 0u);
+        }
+
+        /* Non-CH soft key (e.g. TNR = 0) passes straight through */
+        vmr_state_t s = idle_ssb_radio();
+        s.soft_key_assignments[0] = 0u;
+        assert(vmr_modal_key(&s, VMR_KEY_A, 0u) == 0u);
+    }
+
+    /* 10. Debounced key matrix cancels even when an earlier modal_key slot consumes the key */
+    {
+        vmr_state_t s = idle_ssb_radio();
+        s.debounced_key_matrix[0] = 0x04u; /* A still held at long-hold */
+        arm_from_softkey(&s, 0u);
+        assert(s.state == VMR_STATE_REQUEST_START);
+        /* Holding A after confirmation must NOT cancel repeat */
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_REQUEST_START);
+        /* Releasing A clears arm_hold_mask without cancelling */
+        s.debounced_key_matrix[0] = 0x00u;
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_REQUEST_START && s.arm_hold_mask == 0u);
+        /* Pressing B (e.g. bound to Menu/MODS in softkey-pages slot 3) cancels on tick */
+        s.debounced_key_matrix[0] = 0x08u;
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_IDLE && s.dvs_stop_calls == 1u);
+
+        /* Pressing a second key while A is still held also cancels immediately */
+        s = idle_ssb_radio();
+        s.debounced_key_matrix[0] = 0x04u;
+        arm_from_softkey(&s, 0u);
+        s.debounced_key_matrix[0] = 0x0cu; /* A + B */
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_IDLE && s.dvs_stop_calls == 1u);
+
+        /* Mic keypad press (byte 2) cancels immediately too */
+        s = idle_ssb_radio();
+        arm_from_softkey(&s, 0u);
+        s.debounced_key_matrix[2] = 0x01u;
+        vmr_lifecycle(&s, VMR_EVENT_TICK);
+        assert(s.state == VMR_STATE_IDLE && s.dvs_stop_calls == 1u);
+    }
+
+    puts("voice-memory-repeat host C tests: 10/10 passed");
+    return 0;
+}
