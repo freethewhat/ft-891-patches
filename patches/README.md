@@ -122,6 +122,12 @@ in the client manifest, not as overlapping physical RAM allocations. The
   (stock) and a long hold (~1 s) repeat up to 5 times on USB/LSB simplex using
   F-LIST **`PB`** and Menu `04-04 BEACON INTERVAL` (F-LIST stays 100% stock;
   Badge Bus readout; instant cancel on keys/MULTI/PTT/dial/fault). **Draft simulator-only prototype; transmits.**
+- [US 60 m VFO Operation](us-60m-vfo/README.md) enables simplex VFO transmit on
+  unmodified US units across the 2026 US 60 m contiguous sub-band and four
+  discrete 100 W channels in CW, USB, and DATA-U, with non-destructive runtime
+  and CAT-reported 9 W clamping inside `5351.5–5366.5 kHz` (including
+  `M-503`/`M-508`) and Badge Bus status (`60M` / `CH1`–`CH5` or `9W`).
+  **Simulator-only prototype; transmits.**
 
 ## Separate MAIN experiment
 
@@ -170,6 +176,7 @@ conflict is declared, not that every combination has been tested.
 | [`swr-replay`](swr-replay/patch.toml) · [test](swr-replay/bench-card.md) | `0.3.0` | Simulator tested | PANEL: 1794 | 0 | 0 | — | — |
 | [`swr-sweep`](swr-sweep/patch.toml) · [test](swr-sweep/bench-card.md) | `0.4.1` | Simulator tested | MAIN: 3035 | 52 | 0 | key-bus, function-pages, lifecycle-bus, scratch-bus, swr-meter, swr-replay, tx-bus | — |
 | [`tx-bus`](tx-bus/patch.toml) · [test](tx-bus/bench-card.md) | `0.4.1` | Simulator tested | MAIN: 1052 | 6 | 0 | — | — |
+| [`us-60m-vfo`](us-60m-vfo/patch.toml) · [test](us-60m-vfo/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 556 | 0 | 0 | badge-bus | — |
 | [`voice-memory-repeat`](voice-memory-repeat/patch.toml) · [test](voice-memory-repeat/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 2072 | 22 | 0 | key-bus, lifecycle-bus, badge-bus | — |
 
 ### MAIN bus consumers
