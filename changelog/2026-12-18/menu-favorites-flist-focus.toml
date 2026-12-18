@@ -1,0 +1,5 @@
+audience = "operator"
+section = "Fixed"
+summary = "Menu Favorites 1.9.3 keeps MULTI focused on recalled adjustable F-LIST favorites (SPD, PRC, MON, NB, PTC, T/D, TNE, DCS, RPT) across repeated turns instead of jumping to the active plain soft key after one click, and clears temporary focus when a recalled DSP bar (SFT, WDH, NCH, DNR, CNT, APF) is dismissed with a toggle key. Simulator tested."
+mods = ["menu-favorites"]
+links = ["https://github.com/rwjblue/ft-891-firmware-study/issues/658"]

@@ -316,6 +316,39 @@ static inline bool fav_multi_press_step(MenuFavState *s) {
     return true;
 }
 
+static inline void fav_clear_stale_temp_focus(MenuFavState *s) {
+    if ((s->cw_edit_and_list_flags & CW_TEMP_FUNC_BIT) == 0u) {
+        return;
+    }
+    if (s->softkey_temp_func_id > FLIST_MAX_ID) {
+        return;
+    }
+    if (s->softkey_focus_timer != 0u || s->panel_popup_aux_timer != 0u) {
+        return;
+    }
+    s->cw_edit_and_list_flags =
+        (uint8_t)(s->cw_edit_and_list_flags & (uint8_t)~CW_TEMP_FUNC_BIT);
+}
+
+static inline void fav_stock_turn_step(
+    MenuFavState *s,
+    void (*stock_route)(MenuFavState *)
+) {
+    fav_clear_stale_temp_focus(s);
+    bool preserve = (s->cw_edit_and_list_flags & CW_TEMP_FUNC_BIT) != 0u &&
+                    s->softkey_temp_func_id <= FLIST_MAX_ID &&
+                    s->softkey_focus_timer != 0u;
+    uint8_t saved_fid = s->softkey_temp_func_id;
+    stock_route(s);
+    if (preserve &&
+        s->softkey_focus_timer != 0u &&
+        (s->panel_popup_screen_flags & 0xf8u) == 0u &&
+        s->softkey_temp_func_id == saved_fid) {
+        s->cw_edit_and_list_flags =
+            (uint8_t)(s->cw_edit_and_list_flags | CW_TEMP_FUNC_BIT);
+    }
+}
+
 #include "menu_abbr_table.h"
 
 static inline void fav_f_preview(

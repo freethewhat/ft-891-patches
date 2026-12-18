@@ -504,13 +504,141 @@ class MenuFavoritesAcceptanceTests(LiveFavorites, RadioTestCase):
                     self.assertNotEqual(self.ram(0xFF247E, 2), bytes(2))
                     before = self.cat("SH0;")
                     self.turn_multi(1)
-                    self.assertNotEqual(self.cat("SH0;"), before)
+                    after1 = self.cat("SH0;")
+                    self.assertNotEqual(after1, before)
+                    self.turn_multi(1)
+                    self.assertNotEqual(self.cat("SH0;"), after1)
                 else:
                     addr = 0xFF8CE6 if fid == 3 else 0xFF8DC5
                     level = self.ram(addr)[0]
                     self.turn_multi(1)
                     self.assertEqual(self.ram(addr)[0], level + 1)
+                    self.assertTrue(self.ram(0xFF2024)[0] & 2)
+                    self.turn_multi(1)
+                    self.assertEqual(self.ram(addr)[0], level + 2)
+                    self.assertTrue(self.ram(0xFF2024)[0] & 2)
                 self.assert_ram(0xFF2426, bytes([fid]))
+
+    def test_recall_cw_speed_from_flist_stays_focused_across_multi_turns(self):
+        # Exact repro of ft-891-firmware-study#658: bind F-LIST SPD (30) to slot A
+        # from F-LIST while plain [A] is SFT (IF Shift), recall [F]+[A], and turn
+        # MULTI multiple detents without jumping to SHIFT after the first click.
+        self.cat("MD03;")  # CW-U
+        self.cat("KS012;")
+        self.assertEqual(self.cat("IS0;"), "IS00+0000;")
+        self.assertEqual(self.softkeys()[0].label, "SFT")
+
+        # Open F-LIST -> page 2 (starts at func_id 30 = SPD) -> bind [F]+[A].
+        for _ in range(3):
+            self.tap("F")
+        self.assert_in_flist()
+        self.chord("F", "A", pre_ms=150)
+        self.assert_fram(FRAM_FAV_BASE + 1, bytes([0xC0 + 30]))
+        self.assert_on_operating_screen()
+
+        # Recall [F]+[A] and turn MULTI across multiple detents in both directions.
+        self.chord("F", "A")
+        self.assert_ram(0xFF2426, bytes([30]))
+        self.assertTrue(self.ram(0xFF2024)[0] & 2)
+        self.assert_toast("SPEED")
+        self.assert_toast("12wpm")
+
+        for delta, expected_ks, expected_toast in (
+            (1, "KS013;", "13wpm"),
+            (1, "KS014;", "14wpm"),
+            (1, "KS015;", "15wpm"),
+            (-1, "KS014;", "14wpm"),
+        ):
+            self.turn_multi(delta)
+            self.assertEqual(self.cat("KS;"), expected_ks)
+            self.assertTrue(self.ram(0xFF2024)[0] & 2)
+            self.assert_ram(0xFF2426, bytes([30]))
+            self.assert_toast("SPEED")
+            self.assert_toast(expected_toast)
+            self.assertEqual(self.cat("IS0;"), "IS00+0000;")
+
+        # Tapping MULTI dismisses the toast and clears temporary focus cleanly.
+        self.tap("MULTI")
+        self.assertEqual(self.ram(0xFF247A, 2), bytes(2))
+        self.assertFalse(self.ram(0xFF2024)[0] & 2)
+
+    def test_all_toast_flist_favorites_stay_focused_across_multiple_turns(self):
+        # Audit coverage for all 9 toast-based adjustable F-LIST functions whose
+        # stock MULTI handlers invoke softkey_clear_temp_and_arm (0x00bcb6).
+        cases = (
+            (2, "MD02;", ("PL010;",), "PL;", True),  # PRC (Speech Processor)
+            (3, "MD02;", ("ML1010;",), "ML1;", True),  # MON (Monitor level)
+            (8, "MD02;", ("NL0002;",), "NL0;", True),  # NB (Noise Blanker)
+            (30, "MD03;", ("KS012;",), "KS;", True),  # SPD (CW speed)
+            (33, "MD03;", ("KP05;",), "KP;", True),  # PTC (CW pitch)
+            (36, "MD04;", ("CT00;",), "CT0;", False),  # T/D (FM Tone/DCS mode)
+            (37, "MD04;", ("CN00001;",), "CN00;", False),  # TNE (CTCSS tone)
+            (38, "MD04;", ("CN01001;",), "CN01;", False),  # DCS (DCS code)
+            (39, "MD04;", ("OS00;",), "OS0;", False),  # RPT (Repeater shift)
+        )
+        for fid, mode_cmd, setup_cmds, query, check_shift in cases:
+            with self.subTest(fid=fid):
+                self.sim.restore(self._boot_snapshot)
+                self.cat(mode_cmd)
+                for cmd in setup_cmds:
+                    self.cat(cmd)
+                if check_shift:
+                    shift_before = self.cat("IS0;")
+                self.assert_cat(
+                    f"FK01W,FAV,A,FUNC:{fid:02d};",
+                    f"FK01V,FAV,A,FUNC:{fid:02d};",
+                )
+                self.chord("F", "A")
+                self.assert_ram(0xFF2426, bytes([fid]))
+                self.assertTrue(self.ram(0xFF2024)[0] & 2)
+                self.assertNotEqual(self.ram(0xFF247A, 2), bytes(2))
+
+                v0 = self.cat(query)
+                self.turn_multi(1)
+                v1 = self.cat(query)
+                self.assertNotEqual(v1, v0)
+                self.assertTrue(self.ram(0xFF2024)[0] & 2)
+                self.assert_ram(0xFF2426, bytes([fid]))
+
+                self.turn_multi(1)
+                v2 = self.cat(query)
+                self.assertNotEqual(v2, v1)
+                self.assertTrue(self.ram(0xFF2024)[0] & 2)
+                self.assert_ram(0xFF2426, bytes([fid]))
+                if check_shift:
+                    self.assertEqual(self.cat("IS0;"), shift_before)
+
+    def test_dsp_bar_favorite_dismissed_by_toggle_key_clears_temp_focus(self):
+        # Secondary audit regression: dismissing an aux DSP-bar favorite (WDH=10)
+        # with a non-adjustable toggle key (IPO=5) closes panel_popup_aux without
+        # calling toast_overlay_clear; bit 1 must be cleared so subsequent MULTI
+        # turns no longer adjust WDH.
+        self.assert_cat("FK01W,KEYS,A,FUNC:00;", "FK01V,KEYS,A,FUNC:00;")  # TNR
+        self.assert_cat("FK01W,KEYS,B,FUNC:05;", "FK01V,KEYS,B,FUNC:05;")  # IPO
+        self.assert_cat("FK01W,FAV,A,FUNC:10;", "FK01V,FAV,A,FUNC:10;")  # WDH
+
+        self.chord("F", "A")
+        self.assert_ram(0xFF2426, bytes([10]))
+        self.assertTrue(self.ram(0xFF2024)[0] & 2)
+        self.assertNotEqual(self.ram(0xFF247E, 2), bytes(2))
+
+        w0 = self.cat("SH0;")
+        self.turn_multi(1)
+        w1 = self.cat("SH0;")
+        self.assertNotEqual(w1, w0)
+        self.turn_multi(1)
+        w2 = self.cat("SH0;")
+        self.assertNotEqual(w2, w1)
+
+        # Dismiss the WDH DSP bar with plain [B] (IPO).
+        self.tap("B")
+        self.assertEqual(self.ram(0xFF247E, 2), bytes(2))
+        self.assertFalse(self.ram(0xFF2024)[0] & 2)
+
+        # Next MULTI turn must not re-open or change WDH.
+        self.turn_multi(1)
+        self.assertEqual(self.cat("SH0;"), w2)
+        self.assertEqual(self.ram(0xFF247E, 2), bytes(2))
 
     def test_momentary_bind_rejected(self):
         for fid in (18, 19):
@@ -1173,6 +1301,34 @@ class MultiCATTests(MultiLayout, RadioTestCase):
             image[0x5804:0x5807] = b"M\xca\x9a"
             self.assertEqual(self.sim.status().fram_write_count, writes + 3)
             self.assertEqual(self.sim.fram_bytes(), image)
+
+    def test_shift_multi_takes_over_from_recalled_toast_favorite(self):
+        self.cat("MD03;")
+        self.cat("KS012;")
+        self.assert_cat("FK01W,FAV,A,FUNC:30;", "FK01V,FAV,A,FUNC:30;")
+        self.assert_cat("FK01W,MULTI,SHIFT,MENU:1603;", "FK01V,MULTI,SHIFT,MENU:1603;")
+        pwr_before = self.cat("EX1603;")
+
+        # Recall SPD and verify plain MULTI adjusts CW speed across turns.
+        self.chord("F", "A")
+        self.turn_multi(1)
+        self.assertEqual(self.cat("KS;"), "KS013;")
+        self.assertTrue(self.ram(0xFF2024)[0] & 2)
+
+        # Pressing [F] dismisses the SPD toast; a fresh [F]+turn MULTI hands
+        # off cleanly to shift-multi (sentinel 0xfe) without interference.
+        self.tap("F")
+        self.assertFalse(self.ram(0xFF2024)[0] & 2)
+        with self.hold("F"):
+            self.turn_multi(-1)
+        self.assertNotEqual(self.cat("EX1603;"), pwr_before)
+        self.assert_ram(0xFF2426, bytes([0xFE]))
+        self.assertTrue(self.ram(0xFF2024)[0] & 2)
+        self.assertEqual(self.cat("KS;"), "KS013;")
+        # Subsequent ticks leave shift-multi's 0xfe sentinel intact.
+        self.advance(50)
+        self.assert_ram(0xFF2426, bytes([0xFE]))
+        self.assertTrue(self.ram(0xFF2024)[0] & 2)
 
 
 class IncompatibleMultiCATTests(RadioTestCase):

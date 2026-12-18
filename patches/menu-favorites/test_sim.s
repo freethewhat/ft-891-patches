@@ -103,6 +103,10 @@ sim_func_arms_toast:
 	.space 1
 sim_func_sets_suppress:
 	.space 1
+sim_turn_mode:
+	.space 1
+sim_turn_seen_bit1:
+	.space 1
 
 	.align 4
 	.global live_focus, live_ticks
@@ -140,9 +144,58 @@ menu_save_if_dirty:
 menu_item_format_value:
 	bra	.Lstub_bad_fram:16	; must not reach a stock editor on recall
 multi_knob_clear_temp_toast:
-multi_knob_route_continue:
 multi_knob_finish:
 softkey_focus_timer_tick:
+	rts
+; sim_turn_mode controls simulated stock multi_knob_route_continue behavior:
+;   0 = no-op
+;   1 = simulate softkey_clear_temp_and_arm (clear bit 1, rearm timer=200)
+;   2 = simulate shift-multi takeover (clear bit 1, sentinel=0xfe, timer=0)
+;   3 = simulate toast_overlay_clear (clear bit 1, timer=0)
+;   4 = simulate popup opening (clear bit 1, popup |= 0x08, timer=200)
+multi_knob_route_continue:
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	mov.b	r0l, @sim_turn_seen_bit1:24
+	mov.b	@sim_turn_mode:24, r0l
+	beq	.Lmkrc_done:16
+	cmp.b	#1, r0l
+	beq	.Lmkrc_rearm:8
+	cmp.b	#2, r0l
+	beq	.Lmkrc_sm:8
+	cmp.b	#3, r0l
+	beq	.Lmkrc_clear:8
+	cmp.b	#4, r0l
+	beq	.Lmkrc_popup:8
+	bra	.Lmkrc_done:8
+.Lmkrc_rearm:
+	bclr	#1, @cw_edit_and_list_flags:24
+	mov.w	#200, r0
+	mov.w	r0, @softkey_focus_timer:24
+	bra	.Lmkrc_clobber:8
+.Lmkrc_sm:
+	bclr	#1, @cw_edit_and_list_flags:24
+	mov.b	#0xfe, r0l
+	mov.b	r0l, @softkey_temp_func_id:24
+	sub.w	r0, r0
+	mov.w	r0, @softkey_focus_timer:24
+	bra	.Lmkrc_clobber:8
+.Lmkrc_clear:
+	bclr	#1, @cw_edit_and_list_flags:24
+	sub.w	r0, r0
+	mov.w	r0, @softkey_focus_timer:24
+	bra	.Lmkrc_clobber:8
+.Lmkrc_popup:
+	bclr	#1, @cw_edit_and_list_flags:24
+	bset	#3, @panel_popup_screen_flags:24
+	mov.w	#200, r0
+	mov.w	r0, @softkey_focus_timer:24
+.Lmkrc_clobber:
+	mov.l	#0xdead1111, er0
+	mov.l	#0xdead2222, er1
+	mov.l	#0xdead3333, er2
+	mov.l	#0xdead4444, er3
+.Lmkrc_done:
 	rts
 
 ; --- FRAM stubs: verify the stock pair, mode triple or FAV record; clobber er0..er3 ---
@@ -317,8 +370,12 @@ reset_state:
 	mov.b	r0l, @sim_flist_cursor_id:24
 	mov.b	r0l, @sim_func_arms_toast:24
 	mov.b	r0l, @sim_func_sets_suppress:24
+	mov.b	r0l, @sim_turn_mode:24
+	mov.b	r0l, @sim_turn_seen_bit1:24
 	sub.w	r0, r0
 	mov.w	r0, @softkey_focus_timer:24
+	mov.w	r0, @panel_popup_aux_timer:24
+	mov.l	er0, @live_focus:24
 	rts
 
 	.macro checked_chord
@@ -740,6 +797,109 @@ _main:
 	cmp.b	#0x56, r0l		; 'V' (VLC)
 	bne	.Lfail_17:16
 
+	; === Test 8: F-LIST temp focus preserved across stock softkey_clear_temp_and_arm ===
+	jsr	@reset_state
+	mov.b	#30, r0l		; SPD (CW keyer speed)
+	mov.b	r0l, @softkey_temp_func_id:24
+	mov.b	#0x02, r0l
+	mov.b	r0l, @cw_edit_and_list_flags:24
+	mov.w	#200, r0
+	mov.w	r0, @softkey_focus_timer:24
+	mov.b	#1, r0l			; simulate softkey_clear_temp_and_arm
+	mov.b	r0l, @sim_turn_mode:24
+	mov.l	er7, @saved_sp:24
+	jsr	@_fav_live_turn
+	mov.l	@saved_sp:24, er0
+	cmp.l	er0, er7
+	bne	.Lfail_18:16
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	beq	.Lfail_18:16		; bit 1 must be restored
+	mov.b	@softkey_temp_func_id:24, r0l
+	cmp.b	#30, r0l
+	bne	.Lfail_18:16
+
+	; shift-multi takeover (sentinel 0xfe, timer=0) must NOT restore bit 1
+	mov.b	#2, r0l
+	mov.b	r0l, @sim_turn_mode:24
+	jsr	@_fav_live_turn
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	bne	.Lfail_18:16
+	mov.b	@softkey_temp_func_id:24, r0l
+	cmp.b	#0xfe, r0l
+	bne	.Lfail_18:16
+
+	; toast cleared during turn must NOT restore bit 1
+	jsr	@reset_state
+	mov.b	#30, r0l
+	mov.b	r0l, @softkey_temp_func_id:24
+	mov.b	#0x02, r0l
+	mov.b	r0l, @cw_edit_and_list_flags:24
+	mov.w	#200, r0
+	mov.w	r0, @softkey_focus_timer:24
+	mov.b	#3, r0l
+	mov.b	r0l, @sim_turn_mode:24
+	jsr	@_fav_live_turn
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	bne	.Lfail_18:16
+
+	; popup opening during turn must NOT restore bit 1
+	jsr	@reset_state
+	mov.b	#30, r0l
+	mov.b	r0l, @softkey_temp_func_id:24
+	mov.b	#0x02, r0l
+	mov.b	r0l, @cw_edit_and_list_flags:24
+	mov.w	#200, r0
+	mov.w	r0, @softkey_focus_timer:24
+	mov.b	#4, r0l
+	mov.b	r0l, @sim_turn_mode:24
+	jsr	@_fav_live_turn
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	bne	.Lfail_18:16
+
+	; Orphaned DSP-bar bit 1 (fid=10, both timers 0) is cleared by _fav_live_tick
+	; and before stock routing in _fav_live_turn; sentinel 0xfe is untouched.
+	jsr	@reset_state
+	mov.b	#10, r0l
+	mov.b	r0l, @softkey_temp_func_id:24
+	mov.b	#0x02, r0l
+	mov.b	r0l, @cw_edit_and_list_flags:24
+	mov.w	#200, r0
+	mov.w	r0, @panel_popup_aux_timer:24
+	jsr	@_fav_live_tick
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	beq	.Lfail_19:16		; still active while aux bar open
+	sub.w	r0, r0
+	mov.w	r0, @panel_popup_aux_timer:24
+	jsr	@_fav_live_tick
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	bne	.Lfail_19:16		; cleared once aux bar closed
+
+	; Same stale cleanup happens before stock turn routing if turn arrives first.
+	mov.b	#0x02, r0l
+	mov.b	r0l, @cw_edit_and_list_flags:24
+	jsr	@_fav_live_turn
+	mov.b	@sim_turn_seen_bit1:24, r0l
+	bne	.Lfail_19:16
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	bne	.Lfail_19:16
+
+	; Sentinel 0xfe (shift-multi) is never cleared by stale-focus cleanup.
+	mov.b	#0xfe, r0l
+	mov.b	r0l, @softkey_temp_func_id:24
+	mov.b	#0x02, r0l
+	mov.b	r0l, @cw_edit_and_list_flags:24
+	jsr	@_fav_live_tick
+	mov.b	@cw_edit_and_list_flags:24, r0l
+	and.b	#0x02, r0l
+	beq	.Lfail_19:16
+
 	sub.b	r0l, r0l
 	rts
 
@@ -793,6 +953,12 @@ _main:
 	rts
 .Lfail_17:
 	mov.b	#17, r0l
+	rts
+.Lfail_18:
+	mov.b	#18, r0l
+	rts
+.Lfail_19:
+	mov.b	#19, r0l
 	rts
 
 	.include "patches/menu-favorites/test_fk.s"
