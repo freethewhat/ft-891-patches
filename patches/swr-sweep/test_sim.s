@@ -147,12 +147,19 @@ load_rx:
 	rts
 flush_vfo:
 	bclr #6, @motion:24
+	mov.l #0x000409ac, er4      ; model stock flush_vfo clobbering ER4-ER6
+	mov.l #0xdead0005, er5
+	mov.l #0xdead0006, er6
 	rts
 build_frame:
 swr_sample:
 tx_call:
 mark_dirty:
+	rts
 beep_error:
+	mov.l #0xdead0004, er4      ; model stock beep_error clobbering ER4-ER6
+	mov.l #0xdead0005, er5
+	mov.l #0xdead0006, er6
 	rts
 _main:
 	mov.l er7, er6
@@ -208,8 +215,20 @@ _main:
 	bne .Lbad:16
 	mov.b #0x40, r0l
 	mov.b r0l, @atas:24
+	; Verify ER4-ER6 preservation across stock flush_vfo during arming.
+	mov.l #0x000402c0, er4
+	mov.l #0x00329300, er5
+	mov.l er6, @-er7
+	mov.l #0x00d80400, er6
 	mov.b #7, r0l
 	jsr @_scan_tool:24
+	cmp.l #0x000402c0, er4
+	bne .Lbad_pop:16
+	cmp.l #0x00329300, er5
+	bne .Lbad_pop:16
+	cmp.l #0x00d80400, er6
+	bne .Lbad_pop:16
+	mov.l @er7+, er6
 	mov.b @phase:24, r0l
 	cmp.b #1, r0l
 	bne .Lbad:16
@@ -277,6 +296,8 @@ _main:
 	bne .Lbad
 	sub.l er0, er0
 	rts
+.Lbad_pop:
+	mov.l @er7+, er6
 .Lbad:
 	mov.l #1, er0
 	rts

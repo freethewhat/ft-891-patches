@@ -1,0 +1,5 @@
+audience = "developer"
+section = "Fixed"
+summary = "Preserve callee-saved ER4-ER6 in swr-sweep across stock load_rx/flush_vfo and beep_error calls during sweep arming so key-bus modal handlers keep their dispatch register state."
+mods = ["swr-sweep"]
+links = ["https://github.com/rwjblue/ft-891-patches/issues/209"]
