@@ -36,6 +36,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from tools.acceptance_contracts import (
+    AcceptanceContractMonitor,
+    ContractOverlaySpec,
+    build_composed_contract_plan,
+    create_observed_sim,
+    parse_assert_contracts,
+    verify_radiosim_observer_support,
+)
 from tools.patchbuild import (
     PROFILE_PATH,
     ROOT,
@@ -793,6 +801,7 @@ class AcceptanceSession:
         wdt_timeout_ms: int = 350,
         snapshot_cache_dir: Path | None = None,
         compiled_patches: dict[str, dict[str, list[Region]]] | None = None,
+        assert_contracts: Sequence[str] = (),
     ) -> None:
         self.stock_main = stock_main
         self.stock_panel = stock_panel
@@ -806,6 +815,12 @@ class AcceptanceSession:
             raise ValueError("wdt_timeout_ms must be between 1 and 350")
         self.wdt_timeout_ms = wdt_timeout_ms
         self.snapshot_cache_dir = snapshot_cache_dir
+        self.assert_contracts: tuple[str, ...] = (
+            parse_assert_contracts(assert_contracts) if assert_contracts else ()
+        )
+        if self.assert_contracts:
+            verify_radiosim_observer_support(radiosim_mod)
+        self.contracts_verified_count: int = 0
         self._latest_distribution: dict[str, Any] | None = None
         self._bindir: Path | None = None
         self._compiled_patches: dict[str, dict[str, list[Region]]] = (
@@ -1414,6 +1429,16 @@ class DistributionPresetStack:
         )
 
     @classmethod
+    def stack_images(cls, session: AcceptanceSession) -> tuple[bytes, bytes]:
+        spec = cls._distribution_spec
+        main, panel = session.build_stack(spec.local_patches, spec.upstream_patches)
+        if cls.fill_build_version:
+            main = cls.fill_slots(main, spec)
+        if cls.stock_panel:
+            panel = session.stock_panel
+        return main, panel
+
+    @classmethod
     def stack_snapshot(cls, session: AcceptanceSession) -> bytes:
         spec = cls._distribution_spec
         if cls.fill_build_version:
@@ -1494,6 +1519,11 @@ class EmbeddedMainStack(ReportedMainStack):
         )
 
     @classmethod
+    def stack_images(cls, session: AcceptanceSession) -> tuple[bytes, bytes]:
+        main, _ = session.build_stack(cls.patches, cls.upstream_patches)
+        return cls.fill_slots(main), session.stock_panel
+
+    @classmethod
     def stack_snapshot(cls, session: AcceptanceSession) -> bytes:
         return session.boot_snapshot(
             cls.patches,
@@ -1518,10 +1548,13 @@ class RadioTestCase(unittest.TestCase):
     upstream_patches: tuple[str, ...] = ()
     resolved_patches: tuple[str, ...] = ()
     resolved_upstream_patches: tuple[str, ...] = ()
+    contract_overlays: tuple[ContractOverlaySpec, ...] = ()
     stock_panel = False
 
     _session: AcceptanceSession
-    _boot_snapshot: bytes
+    _boot_snapshot: bytes | None = None
+    _stack_images: tuple[bytes, bytes] | None = None
+    _observed_sim: Any | None = None
     sim: Any
 
     @classmethod
@@ -1531,6 +1564,15 @@ class RadioTestCase(unittest.TestCase):
         cls.resolved_patches = cls.patches
         cls.resolved_upstream_patches = cls.upstream_patches
         return cls.patches, cls.upstream_patches
+
+    @classmethod
+    def stack_images(cls, session: AcceptanceSession) -> tuple[bytes, bytes]:
+        main, panel = session.build_stack(
+            cls.resolved_patches, cls.resolved_upstream_patches
+        )
+        if cls.stock_panel:
+            panel = session.stock_panel
+        return main, panel
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1548,7 +1590,27 @@ class RadioTestCase(unittest.TestCase):
             )
 
         cls._session = session
-        cls._boot_snapshot = cls.stack_snapshot(session)
+        if session.assert_contracts:
+            snap_owner = next(
+                (c for c in cls.__mro__ if "stack_snapshot" in c.__dict__),
+                RadioTestCase,
+            )
+            img_owner = next(
+                (c for c in cls.__mro__ if "stack_images" in c.__dict__),
+                RadioTestCase,
+            )
+            if cls.__mro__.index(snap_owner) < cls.__mro__.index(img_owner):
+                raise RuntimeError(
+                    f"image.custom_snapshot_unsupported: {cls.__name__} overrides "
+                    f"stack_snapshot() on {snap_owner.__name__} without overriding "
+                    "stack_images(); migrate custom image/FRAM setup to stack_images() "
+                    "before running --assert-contracts"
+                )
+            cls._stack_images = cls.stack_images(session)
+            cls._boot_snapshot = None
+        else:
+            cls._stack_images = None
+            cls._boot_snapshot = cls.stack_snapshot(session)
 
     @classmethod
     def stack_snapshot(cls, session: AcceptanceSession) -> bytes:
@@ -1560,9 +1622,65 @@ class RadioTestCase(unittest.TestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        self._observed_sim = None
+        if self._session.assert_contracts:
+            assert self._stack_images is not None
+            main_img, panel_img = self._stack_images
+            compiled = {
+                name: self._session.compile_local_patch(name)
+                for name in self.resolved_patches
+            }
+            plan = build_composed_contract_plan(
+                scenario=self.id(),
+                selected_contracts=self._session.assert_contracts,
+                patches=self.resolved_patches,
+                main_image=main_img,
+                panel_image=panel_img,
+                compiled_by_patch=compiled,
+                overlays=self.contract_overlays,
+            )
+            if plan is not None:
+                monitor = AcceptanceContractMonitor(plan)
+                obs_sim = create_observed_sim(
+                    self._session.radiosim, main_img, panel_img, plan, monitor
+                )
+                self._observed_sim = obs_sim
+                self.sim = obs_sim
+                try:
+                    self._session._arm_wdt(self.sim)
+                    self._session._boot_to_settled_operating(self.sim)
+                    self._boot_snapshot = self.sim.snapshot()
+                except BaseException:
+                    obs_sim.close()
+                    self._observed_sim = None
+                    raise
+                return
+
+        if self._boot_snapshot is None:
+            self.__class__._boot_snapshot = self.stack_snapshot(self._session)
         self.sim = self._session.shared_sim()
         self.sim.restore(self._boot_snapshot)
         self._session._arm_wdt(self.sim)
+
+    def restore_baseline(self, snapshot: bytes) -> None:
+        """Restore an unobserved baseline snapshot (finalizing contracts first when observed)."""
+        if hasattr(self.sim, "finish_observation_and_restore_baseline"):
+            self.sim.finish_observation_and_restore_baseline(snapshot)
+        else:
+            self.sim.restore(snapshot)
+        self._session._arm_wdt(self.sim)
+
+    def tearDown(self) -> None:
+        obs_sim = self._observed_sim
+        self._observed_sim = None
+        try:
+            if obs_sim is not None:
+                obs_sim.finalize_contracts()
+                self._session.contracts_verified_count += 1
+        finally:
+            if obs_sim is not None:
+                obs_sim.close()
+            super().tearDown()
 
     # ------------------------------------------------------------------
     # Actions (front-panel keys, encoders, PTT, ADC meters, CAT, power)
@@ -2578,9 +2696,15 @@ def _run_work_item_worker(
         }
     buf = io.StringIO()
     t0 = time.monotonic()
+    verified_before = (
+        _WORKER_SESSION.contracts_verified_count if _WORKER_SESSION is not None else 0
+    )
     runner = unittest.TextTestRunner(stream=buf, verbosity=verbosity)
     result = runner.run(suite)
     elapsed = time.monotonic() - t0
+    verified_after = (
+        _WORKER_SESSION.contracts_verified_count if _WORKER_SESSION is not None else 0
+    )
     return {
         "module": item.label,
         "tests_run": result.testsRun,
@@ -2588,6 +2712,7 @@ def _run_work_item_worker(
         "failures": len(result.failures),
         "errors": len(result.errors),
         "skipped": len(result.skipped),
+        "contracts_verified": verified_after - verified_before,
         "elapsed": elapsed,
         "output": buf.getvalue(),
     }
@@ -2643,8 +2768,16 @@ def _run_work_items_parallel(
     flash_patches_dir: Path | None,
     gcc_image: str | None,
     verbosity: int,
+    assert_contracts: Sequence[str] = (),
 ) -> int:
     if not items:
+        if assert_contracts:
+            print(
+                "test-acceptance: --assert-contracts matched 0 tests (unselected/skipped != passed)",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
         print(
             "\nAcceptance summary (0 tests) across 0 chunks (0 workers) in 0.0s — OK",
             file=sys.stderr,
@@ -2658,6 +2791,7 @@ def _run_work_items_parallel(
     total_failures = 0
     total_errors = 0
     total_skipped = 0
+    total_contracts_verified = 0
     chunks_executed = 0
     all_ok = True
     compiled_patches = _precompile_local_patches(gcc_image)
@@ -2676,6 +2810,7 @@ def _run_work_items_parallel(
                 gcc_image,
                 Path(snap_dir),
                 compiled_patches,
+                tuple(assert_contracts),
             ),
         ) as pool,
     ):
@@ -2692,6 +2827,7 @@ def _run_work_items_parallel(
             total_failures += res["failures"]
             total_errors += res["errors"]
             total_skipped += res["skipped"]
+            total_contracts_verified += res.get("contracts_verified", 0)
             if not res["ok"]:
                 all_ok = False
             if not res["ok"]:
@@ -2714,7 +2850,16 @@ def _run_work_items_parallel(
                 print(res["output"].rstrip(), file=sys.stderr, flush=True)
 
     wall_s = time.monotonic() - t_all
+    if assert_contracts and total_contracts_verified == 0:
+        all_ok = False
+        print(
+            "test-acceptance: --assert-contracts verified 0 tests (unselected/skipped != passed)",
+            file=sys.stderr,
+            flush=True,
+        )
     summary_parts = [f"{total_tests} tests"]
+    if assert_contracts:
+        summary_parts.append(f"contracts_verified={total_contracts_verified}")
     if total_failures:
         summary_parts.append(f"failures={total_failures}")
     if total_errors:
@@ -2765,6 +2910,7 @@ def _init_worker(
     gcc_image: str | None,
     snapshot_cache_dir: Path | None = None,
     compiled_patches: dict[str, dict[str, list[Region]]] | None = None,
+    assert_contracts: Sequence[str] = (),
 ) -> None:
     global _WORKER_SESSION
     radiosim_mod = import_radiosim(study_dir)
@@ -2777,6 +2923,7 @@ def _init_worker(
         flash_patches_dir=flash_patches_dir,
         snapshot_cache_dir=snapshot_cache_dir,
         compiled_patches=compiled_patches,
+        assert_contracts=assert_contracts,
     )
     set_active_session(_WORKER_SESSION)
     atexit.register(_close_worker_session)
@@ -2975,6 +3122,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Only run test methods/classes matching this substring.",
     )
     cli.add_argument(
+        "--assert-contracts",
+        action="store_true",
+        help="Assert runtime patch contracts from cold boot using RadioSim's native observer.",
+    )
+    cli.add_argument(
+        "--contract",
+        dest="contracts",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="Select specific contract(s) to assert (implies --assert-contracts; e.g., lifecycle-bus, scratch-bus).",
+    )
+    cli.add_argument(
         "filters",
         nargs="*",
         help="Optional patch names or suite filters (e.g., menu-favorites dual-tx-meter).",
@@ -3016,6 +3176,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     try:
+        if args.contracts is not None:
+            assert_contracts = parse_assert_contracts(args.contracts)
+        elif args.assert_contracts:
+            assert_contracts = parse_assert_contracts([])
+        else:
+            assert_contracts = ()
         jobs = parse_jobs(args.jobs)
         shard_index, shard_total = parse_shard(args.shard)
         stock_main, stock_panel = load_stock_images(
@@ -3023,6 +3189,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         resolved_study_dir = discover_study_dir(args.study_dir)
         radiosim_mod = import_radiosim(resolved_study_dir)
+        if assert_contracts:
+            verify_radiosim_observer_support(radiosim_mod)
         modules = discover_acceptance_modules(args.filters)
         flash_patches_dir = discover_flash_patches_dir(args.flash_dir)
         work_items = _select_shard(
@@ -3030,7 +3198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             shard_index,
             shard_total,
         )
-    except (AcceptanceConfigError, ValueError) as exc:
+    except (AcceptanceConfigError, ValueError, RuntimeError) as exc:
         print(f"test-acceptance: {exc}", file=sys.stderr)
         return 2
 
@@ -3049,6 +3217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             flash_patches_dir=flash_patches_dir,
             gcc_image=args.gcc_image,
             verbosity=verbosity,
+            assert_contracts=assert_contracts,
         )
 
     session = AcceptanceSession(
@@ -3058,6 +3227,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         study_dir=resolved_study_dir,
         gcc_image=args.gcc_image,
         flash_patches_dir=flash_patches_dir,
+        assert_contracts=assert_contracts,
     )
     set_active_session(session)
     try:
@@ -3066,6 +3236,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             suite.addTests(_load_work_item_suite(item, idx=idx))
         runner = unittest.TextTestRunner(verbosity=verbosity)
         result = runner.run(suite)
+        if assert_contracts and session.contracts_verified_count == 0:
+            print(
+                "test-acceptance: --assert-contracts verified 0 tests (unselected/skipped != passed)",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
         return 0 if result.wasSuccessful() else 1
     finally:
         set_active_session(None)
