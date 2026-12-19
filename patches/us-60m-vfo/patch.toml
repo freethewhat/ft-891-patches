@@ -18,7 +18,7 @@ release = "01-10"
 address = 0x4f000
 sources = ["entry.s"]
 over = "erased"
-size = 556
+size = 592
 
 # tx_freq_check_band_inhibit: jsr vfo_check_tx_freq_allowed (0x026C1A)
 [[target.main.hook]]
@@ -66,3 +66,5 @@ vfo_memory_mode_flags = 0xff8cd0
 proc_eq_and_split_flags = 0xff8cd3
 menu_clar_select = 0xff8d80
 active_mem_ch = 0xff8e37
+clar_xit_marker = 0x405f8
+clar_xit_effective_mode = 0x405fc

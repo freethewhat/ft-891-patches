@@ -51,10 +51,20 @@ _us60m_classify_vfo:
 	bne	.Lcl_deny
 	btst	#5, @vfo_temp_and_tx_flags:24	; reject CW AUTO MODE temporary switch
 	bne	.Lcl_deny
-	mov.b	@menu_clar_select:24, r0l
-	and.b	#0x03, r0l			; 0=RX(RIT ok), 1=TX(XIT), 2=TRX
+	btst	#7, @vfo_a_clarifier_flags:24	; Clarifier OFF -> always OK
 	beq	.Lcl_clar_ok
-	btst	#7, @vfo_a_clarifier_flags:24	; reject when TX/TRX clarifier is ON
+	mov.l	er0, @-er7
+	mov.l	@clar_xit_marker:24, er0
+	cmp.l	#0x43585431, er0		; 'CXT1' (clar-xit installed)?
+	bne	.Lcl_use_menu
+	mov.l	@er7+, er0
+	jsr	@clar_xit_effective_mode:24	; r0l = effective 05-18 (preserves r0h, er1..er6)
+	bra	.Lcl_check_mode
+.Lcl_use_menu:
+	mov.l	@er7+, er0
+	mov.b	@menu_clar_select:24, r0l
+.Lcl_check_mode:
+	and.b	#0x03, r0l			; 0=RX(RIT ok), 1=TX(XIT), 2=TRX
 	bne	.Lcl_deny
 .Lcl_clar_ok:
 	btst	#7, r0h				; reject fixed 5 MHz channel preset flag

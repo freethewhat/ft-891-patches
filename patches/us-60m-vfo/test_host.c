@@ -180,6 +180,20 @@ static void test_disallowed_modes_and_gates(void) {
     s.vfo_a_clarifier_flags = 0x00; /* Clarifier OFF -> allowed even if menu=TX */
     assert(us60m_check_tx(&s, 0) == 1);
 
+    /* clar-xit CXT1 temporary RAM override takes precedence when installed */
+    s.vfo_a_clarifier_flags = 0x80;
+    s.menu_clar_select = 0; /* saved RX */
+    s.clar_xit_marker = 0x43585431u; /* 'CXT1' */
+    s.clar_xit_state = 0x81; /* temp TX (XIT) */
+    assert(us60m_check_tx(&s, 0) == 0);
+    assert(us60m_badge(&s).top == 0);
+    s.menu_clar_select = 1; /* saved TX */
+    s.clar_xit_state = 0x80; /* temp RX (RIT) */
+    assert(us60m_check_tx(&s, 0) == 1);
+    assert(us60m_badge(&s).bottom == US60M_BADGE_9W);
+    s.clar_xit_marker = 0xFFFFFFFFu; /* clar-xit absent -> falls back to menu=TX */
+    assert(us60m_check_tx(&s, 0) == 0);
+
     /* CW AUTO MODE bit 5 blocks */
     s = make_us_vfo(2, 5358500u);
     s.vfo_temp_and_tx_flags = 0x20;
