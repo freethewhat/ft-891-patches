@@ -100,6 +100,12 @@ in the client manifest, not as overlapping physical RAM allocations. The
 
 ## Change what the radio remembers or shows
 
+- [Band Scope Auto Level](scope-auto-level/README.md) adds automatic noise-floor
+  tracking and contrast scaling (**`AUT`**, inverted) as a 4th `[C]` softkey
+  mode on the built-in LCD band scope (`LV1 → LV2 → LV3 → AUT → LV1`). Defaults
+  ON, persists in 2 B FRAM, keeps stock rollback flags in `0..2`, and rescales
+  outgoing frames non-destructively for instant A/B comparison on a frozen
+  trace. Standalone MAIN mod (`0 B` PANEL flash, disjoint from `ft891_scope`).
 - [Band filters](band-filters/README.md) keeps filter and Clarifier settings
   across band changes and VFO swaps. Check XIT before transmitting and
   restore stock before service alignment. Don't combine with IF-SHIFT Preserve.
@@ -185,6 +191,7 @@ conflict is declared, not that every combination has been tested.
 | [`profiles`](profiles/patch.toml) · [test](profiles/bench-card.md) | `0.3.2` | Simulator tested | MAIN: 1568 | 7 | 848 | function-pages | — |
 | [`quick-tune`](quick-tune/patch.toml) · [test](quick-tune/bench-card.md) | `2.3.0` | Simulator tested | MAIN: 466 | 0 | 0 | key-bus, function-pages, tx-bus, display-bus | — |
 | [`s-meter-hold`](s-meter-hold/patch.toml) · [test](s-meter-hold/bench-card.md) | `0.1.1` | Simulator tested | MAIN: 616 | 64 | 0 | badge-bus | — |
+| [`scope-auto-level`](scope-auto-level/patch.toml) · [test](scope-auto-level/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 632 | 4 | 2 | — | — |
 | [`scratch-bus`](scratch-bus/patch.toml) · [test](scratch-bus/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 322 | 104 | 0 | lifecycle-bus | — |
 | [`shift-multi`](shift-multi/patch.toml) · [test](shift-multi/bench-card.md) | `0.6.2` | Simulator tested | MAIN: 2472 | 7 | 3 | key-bus | — |
 | [`smart-quick-dial`](smart-quick-dial/patch.toml) · [test](smart-quick-dial/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 496 | 0 | 0 | — | quickdial_fine |

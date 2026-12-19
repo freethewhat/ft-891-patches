@@ -1,0 +1,57 @@
+name = "FT-891 Band Scope Auto Level"
+version = "0.1.0"
+note = "Adds automatic noise-floor tracking and contrast scaling (AUT) to the built-in LCD band scope as a 4th [C] softkey mode (LV1 -> LV2 -> LV3 -> AUT -> LV1). Defaults ON on fresh flash, persists across power cycles in 2 B FRAM (0x5B62..0x5B63), keeps stock scope_and_panel_flags (0xFF8D04 / FRAM 0x0184) strictly within 0..2 (LV3 fallback) for clean stock rollback, and rescales outgoing 0x21 / 0x70 scope frames non-destructively without modifying scope_bins_buf (0xFF8A59) so tapping [C] A/B compares instantly on a frozen trace. Standalone MAIN 01-10 mod (0 B PANEL flash, no key-bus dependency, disjoint from ft891_scope). Simulator tested only."
+requires = []
+
+[testing]
+status = "cpu"
+note = "Simulator-verified in dual-MCU RadioSim (noisy band + weak signals, quiet-band MIN_SPAN=64 clamp, single strong adjacent spike p98 clipping, out-of-band zeros, instant [C] A/B toggle preserving raw scope_bins_buf, inverted AUT softkey LCD rendering, FRAM persistence across power cycles, stock rollback invariance, startup 0x70 scope path, and stacking with UPSTREAM_RECOMMENDED + ft891_scope)."
+
+[allocations]
+[[allocations.main_ram]]
+start = 0xff8ff0
+end = 0xff8ff4
+note = "4 B Scope Auto Level RAM cache (2 B cold-boot magic 0x5341 + 1 B enabled flag + 1 B alignment pad)"
+
+[[allocations.fram]]
+start = 0x5b62
+end = 0x5b64
+note = "2 B persisted Scope Auto Level mode (magic 0xA9 + enabled 0|1; defaults ON when uninitialized)"
+
+[target.main]
+release = "01-10"
+
+[[target.main.place]]
+address = 0x4fc00
+sources = ["entry.s"]
+over = "erased"
+size = 632
+
+# panel_tx_send_scope (0x022354): jsr panel_build_scope_frame (0x025D96)
+[[target.main.hook]]
+address = 0x02235c
+insn = "jsr"
+symbol = "_sal_send_scope"
+
+# panel_build_startup_message (0x025E90): jsr panel_build_scope_payload (0x025DAA)
+[[target.main.hook]]
+address = 0x025ede
+insn = "jsr"
+symbol = "_sal_startup_scope"
+
+# Scope-active [C] press handler: jsr fram_save_setting_184 (0x0027D0)
+[[target.main.hook]]
+address = 0x005222
+insn = "jsr"
+symbol = "_sal_key_c"
+
+[target.main.symbols]
+fram_save_setting_184 = 0x0027d0
+fram_read_block = 0x00379c
+fram_write_block = 0x00387c
+panel_build_scope_frame = 0x025d96
+panel_build_scope_payload = 0x025daa
+panel_scope_block = 0xff27fc
+scope_and_panel_flags = 0xff8d04
+sal_ram_magic = 0xff8ff0
+sal_enabled = 0xff8ff2

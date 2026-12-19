@@ -1,0 +1,5 @@
+audience = "operator"
+section = "Added"
+summary = "Band Scope Auto Level (scope-auto-level): adds automatic noise-floor tracking and contrast scaling (AUT) as a 4th [C] softkey mode on the built-in LCD band scope (LV1 -> LV2 -> LV3 -> AUT -> LV1). Defaults ON on fresh flash, persists across power cycles in 2 B FRAM, keeps stock scope level flags within 0..2 (LV3 fallback) for clean rollback, and rescales outgoing scope frames non-destructively so tapping [C] A/B compares instantly on a frozen trace. Standalone MAIN 01-10 mod (0 B PANEL flash, disjoint from ft891_scope). Simulator tested only."
+mods = ["scope-auto-level"]
+links = ["https://github.com/rwjblue/ft-891-patches/issues/172"]
