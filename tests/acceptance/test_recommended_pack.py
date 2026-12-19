@@ -1,24 +1,24 @@
 """Full Recommended Pack integration acceptance tests.
 
-Stacks the local mods and their providers with the three pinned upstream
-rwjblue/891flash mods (voltmeter, bandupdown, quickdial_fine)
-and verifies they compose with zero byte collisions, pass strict WDT
-watchdog timing guards, and coexist cleanly on the same booted virtual FT-891.
+Resolves the latest published Recommended distribution from
+``ft-891-firmware-study/data/firmware-distributions`` and verifies all local
+and pinned upstream ``rwjblue/891flash`` patches compose with zero byte
+collisions, pass strict WDT watchdog timing guards, and coexist cleanly on the
+same booted virtual FT-891.
 """
 
 from __future__ import annotations
 
 from tools.acceptance import (
-    RECOMMENDED_LOCAL_PATCHES,
-    UPSTREAM_RECOMMENDED,
     RadioTestCase,
     RecommendedDistStack,
+    RecommendedLayeredStack,
 )
 from tools.patchbuild import ROOT
 
 
 class RecommendedPackAcceptanceTests(RecommendedDistStack, RadioTestCase):
-    """Exact 20-patch Distribution 6 Recommended stack (MAIN + PANEL)."""
+    """Latest published Recommended distribution stack (MAIN + PANEL)."""
 
     def test_build_version_cat_identity(self) -> None:
         self.assert_on_operating_screen()
@@ -188,11 +188,10 @@ class RecommendedPackAcceptanceTests(RecommendedDistStack, RadioTestCase):
         self.assert_wdt_healthy(max_main_gap_ms=150, max_panel_gap_ms=25)
 
 
-class RecommendedWithAtasTests(RadioTestCase):
-    """Recommended local + upstream stack plus optional Smart ATAS Tune."""
+class RecommendedWithAtasTests(RecommendedLayeredStack, RadioTestCase):
+    """Latest Recommended stack plus optional Smart ATAS Tune."""
 
-    patches = (*RECOMMENDED_LOCAL_PATCHES, "atas-tune")
-    upstream_patches = UPSTREAM_RECOMMENDED
+    extra_patches = ("atas-tune",)
 
     def test_atas_preset_cycle_coexists_with_recommended_stack(self) -> None:
         self.cold_boot_erased_fram()
@@ -206,16 +205,15 @@ class RecommendedWithAtasTests(RadioTestCase):
         self.assert_wdt_healthy()
 
 
-class RecommendedWithBadges(RadioTestCase):
-    # The two consumers can land independently. Exercise whichever are
-    # present together, without adding either to the Recommended Pack.
-    baseline = RECOMMENDED_LOCAL_PATCHES
-    patches = (*baseline, "badge-bus")
+class RecommendedWithBadges(RecommendedLayeredStack, RadioTestCase):
+    # The two badge clients can land independently. Exercise whichever are
+    # present together on top of the latest Recommended stack.
+    _badge_extras: list[str] = ["badge-bus"]
     if (ROOT / "patches/swr-hold/patch.toml").is_file():
-        patches += ("swr-meter", "swr-hold")
+        _badge_extras.extend(("swr-meter", "swr-hold"))
     if (ROOT / "patches/s-meter-hold/patch.toml").is_file():
-        patches += ("s-meter-hold",)
-    upstream_patches = UPSTREAM_RECOMMENDED
+        _badge_extras.append("s-meter-hold")
+    extra_patches = tuple(_badge_extras)
 
     def test_only_requested_badges_change_on_split(self):
         def exercise(mods):
@@ -247,9 +245,14 @@ class RecommendedWithBadges(RadioTestCase):
             self.assert_wdt_healthy()
             yield self.sim.fram_bytes(), self.sim.status().fram_write_count
 
-        actual = list(exercise(self.patches))
+        actual = list(exercise(self.resolved_patches))
+        baseline = tuple(
+            p
+            for p in self.baseline_patches
+            if p not in ("swr-meter", "swr-hold", "s-meter-hold")
+        )
         self.sim.restore(
-            self._session.boot_snapshot(self.baseline, self.upstream_patches)[0]
+            self._session.boot_snapshot(baseline, self.resolved_upstream_patches)[0]
         )
         self._session._arm_wdt(self.sim)
-        self.assertEqual(actual, list(exercise(self.baseline)))
+        self.assertEqual(actual, list(exercise(baseline)))

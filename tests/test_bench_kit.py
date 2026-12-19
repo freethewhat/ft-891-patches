@@ -210,7 +210,7 @@ class BenchKitTests(unittest.TestCase):
             self.assertNotIn("--panel", command)
         self.assertEqual(
             BENCH_STAGES[-1].upstream_patches,
-            ("ft891_voltmeter", "ft891_bandupdown", "ft891_quickdial_fine"),
+            ("ft891_voltmeter", "ft891_bandupdown"),
         )
         self.assertEqual(
             [s.main_patches for s in BENCH_STAGES[:-1]],

@@ -4,11 +4,10 @@
 repo = "rwjblue/891flash"
 revision = "e0cc5c8e1636eb0aa4453fdbc99e3900e5b0dc6e"
 
-# Ordered list of upstream patches included in the Stage 2D Recommended Pack (stack order).
+# Ordered list of upstream patches included in the Recommended Pack (stack order).
 recommended = [
   "voltmeter",
   "bandupdown",
-  "quickdial_fine",
 ]
 
 # Every community patch in rwjblue/891flash patches/ft891_<id>.patch.json.

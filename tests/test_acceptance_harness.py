@@ -31,10 +31,12 @@ from tools.acceptance import (
     UPSTREAM_PATCHES,
     UPSTREAM_PATCHES_BY_FILE,
     UPSTREAM_RECOMMENDED,
+    AcceptanceConfigError,
     AcceptanceSession,
     EmbeddedMainStack,
     RadioTestCase,
     RecommendedDistStack,
+    RecommendedLayeredStack,
     RecommendedModeKeysStack,
     _apply_region_checked,
     _build_work_items,
@@ -51,10 +53,12 @@ from tools.acceptance import (
     discover_flash_patches_dir,
     lcd_region_diff_count,
     load_flash_pin,
+    load_latest_distribution,
     load_menu_id_tables,
     parse_jobs,
     parse_shard,
     read_upstream_patch,
+    resolve_distribution_preset,
     set_active_session,
     verify_flash_pin_dir,
 )
@@ -230,18 +234,202 @@ class AcceptanceHarnessOfflineTests(unittest.TestCase):
         self.assertEqual(out[0x4309F], 0)
         self.assertEqual(out[0x430A0:], image[0x430A0:])
         self.assertIn("build-version", EmbeddedMainStack.patches)
-        for stack in (RecommendedDistStack, RecommendedModeKeysStack):
-            out = stack.fill_slots(bytes(image))
+
+    def test_distribution_loader_and_preset_stack_resolution(self) -> None:
+        def make_dist(revision: int) -> dict[str, object]:
+            return {
+                "revision": revision,
+                "firmware": {
+                    "automaticMain": ["build-version", "panel-relay"],
+                    "providers": ["badge-bus", "display-bus", "lifecycle-bus"],
+                    "catalog": [
+                        {"id": "voltmeter", "bitIndex": 0, "requires": []},
+                        {"id": "bandupdown", "bitIndex": 1, "requires": []},
+                        {"id": "quickdial_fine", "bitIndex": 2, "requires": []},
+                        {"id": "modekeys", "bitIndex": 4, "requires": []},
+                        {"id": "key-bus", "bitIndex": 7, "requires": []},
+                        {
+                            "id": "menu-favorites",
+                            "bitIndex": 8,
+                            "requires": ["key-bus"],
+                        },
+                        {
+                            "id": "softkey-pages",
+                            "bitIndex": 12,
+                            "requires": ["key-bus"],
+                        },
+                        {
+                            "id": "voice-memory-repeat",
+                            "bitIndex": 23,
+                            "requires": ["key-bus"],
+                        },
+                        {"id": "smart-quick-dial", "bitIndex": 26, "requires": []},
+                    ],
+                    "presets": {
+                        "recommended": [
+                            "voltmeter",
+                            "bandupdown",
+                            "menu-favorites",
+                            "softkey-pages",
+                            "voice-memory-repeat",
+                            "smart-quick-dial",
+                        ],
+                        "recommended-modekeys": [
+                            "voltmeter",
+                            "bandupdown",
+                            "quickdial_fine",
+                            "modekeys",
+                            "menu-favorites",
+                        ],
+                    },
+                    "patches": {
+                        "voltmeter": {"requires": []},
+                        "bandupdown": {"requires": []},
+                        "quickdial_fine": {"requires": []},
+                        "modekeys": {"requires": []},
+                        "key-bus": {"requires": []},
+                        "display-bus": {"requires": []},
+                        "lifecycle-bus": {"requires": []},
+                        "badge-bus": {"requires": ["display-bus"]},
+                        "menu-favorites": {"requires": ["key-bus", "display-bus"]},
+                        "softkey-pages": {"requires": ["key-bus"]},
+                        "voice-memory-repeat": {
+                            "requires": ["key-bus", "lifecycle-bus", "badge-bus"]
+                        },
+                        "smart-quick-dial": {"requires": []},
+                        "build-version": {"requires": []},
+                        "panel-relay": {"requires": []},
+                    },
+                },
+                "provenance": {
+                    "voltmeter": {
+                        "url": "https://raw.githubusercontent.com/rwjblue/891flash/abc/patches/ft891_voltmeter.patch.json"
+                    },
+                    "bandupdown": {
+                        "url": "https://raw.githubusercontent.com/rwjblue/891flash/abc/patches/ft891_bandupdown.patch.json"
+                    },
+                    "quickdial_fine": {
+                        "url": "https://raw.githubusercontent.com/rwjblue/891flash/abc/patches/ft891_quickdial_fine.patch.json"
+                    },
+                    "modekeys": {
+                        "url": "https://raw.githubusercontent.com/rwjblue/891flash/abc/patches/ft891_modekeys.patch.json"
+                    },
+                    "key-bus": {"url": "./patches/key-bus.patch.json"},
+                    "display-bus": {"url": "./patches/display-bus.patch.json"},
+                    "lifecycle-bus": {"url": "./patches/lifecycle-bus.patch.json"},
+                    "badge-bus": {"url": "./patches/badge-bus.patch.json"},
+                    "menu-favorites": {"url": "./patches/menu-favorites.patch.json"},
+                    "softkey-pages": {"url": "./patches/softkey-pages.patch.json"},
+                    "voice-memory-repeat": {
+                        "url": "./patches/voice-memory-repeat.patch.json"
+                    },
+                    "smart-quick-dial": {
+                        "url": "./patches/smart-quick-dial.patch.json"
+                    },
+                    "build-version": {"url": "./patches/build-version.patch.json"},
+                    "panel-relay": {"url": "./patches/panel-relay.patch.json"},
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            study_dir = Path(tmp) / "study"
+            with self.assertRaisesRegex(
+                AcceptanceConfigError, "missing firmware distributions"
+            ):
+                load_latest_distribution(study_dir)
+
+            dist_dir = study_dir / "data" / "firmware-distributions"
+            dist_dir.mkdir(parents=True)
+            with self.assertRaisesRegex(
+                AcceptanceConfigError, "no numbered firmware distribution"
+            ):
+                load_latest_distribution(study_dir)
+
+            # Verify numeric ordering (10 > 7 > 2) and ignore non-numeric files.
+            (dist_dir / "README.json").write_text("{}", encoding="utf-8")
+            for rev in (2, 7, 10):
+                (dist_dir / f"{rev}.json").write_text(
+                    json.dumps(make_dist(rev)), encoding="utf-8"
+                )
+            latest = load_latest_distribution(study_dir)
+            self.assertEqual(latest["revision"], 10)
+
+            session = AcceptanceSession(
+                stock_main=b"",
+                stock_panel=b"",
+                radiosim_mod=None,
+                study_dir=study_dir,
+            )
+            image = bytearray(b"\xff" * 0x43100)
+            image[0x43000:0x4300A] = b"000-000000"
+            image[0x4300C:0x43020] = b"MAIN:000-000000+0000"
+            image[0x43020:0x430A0] = b"VS000-000000,0000,stock;".ljust(128, b"\0")
+
+            rec_spec = RecommendedDistStack.resolve_distribution_spec(session)
+            self.assertEqual(rec_spec.revision, 10)
+            self.assertEqual(
+                set(rec_spec.baseline_local_patches),
+                {
+                    "key-bus",
+                    "display-bus",
+                    "lifecycle-bus",
+                    "badge-bus",
+                    "menu-favorites",
+                    "softkey-pages",
+                    "voice-memory-repeat",
+                    "smart-quick-dial",
+                },
+            )
+            self.assertEqual(
+                rec_spec.local_patches,
+                (*rec_spec.baseline_local_patches, "build-version", "panel-relay"),
+            )
+            self.assertEqual(
+                rec_spec.upstream_patches, ("ft891_voltmeter", "ft891_bandupdown")
+            )
+            self.assertEqual(rec_spec.menu_code, b"010GG00000")
+            self.assertEqual(rec_spec.ver_code, b"MAIN:010GG00000     ")
+            self.assertLessEqual(len(rec_spec.vs_reply), 127)
+            self.assertTrue(
+                rec_spec.vs_reply.startswith("VS2026-12-18,dist010,010GG00000,")
+            )
+            out = RecommendedDistStack.fill_slots(bytes(image), rec_spec)
             self.assertEqual(len(out), len(image))
-            self.assertEqual(len(stack.patches) + len(stack.upstream_patches), 20)
-            self.assertIn("dynamic-power", stack.patches)
-            self.assertIn("build-version", stack.patches)
-            self.assertIn("panel-relay", stack.patches)
-            self.assertNotIn("atas-tune", stack.patches)
-            self.assertFalse(stack.stock_panel)
-        self.assertIn("softkey-pages", RecommendedDistStack.patches)
-        self.assertNotIn("softkey-pages", RecommendedModeKeysStack.patches)
-        self.assertIn("ft891_modekeys", RecommendedModeKeysStack.upstream_patches)
+
+            mk_spec = RecommendedModeKeysStack.resolve_distribution_spec(session)
+            self.assertEqual(mk_spec.menu_code, b"010GM00000")
+            self.assertNotIn("softkey-pages", mk_spec.local_patches)
+            self.assertIn("ft891_modekeys", mk_spec.upstream_patches)
+            self.assertIn("ft891_quickdial_fine", mk_spec.upstream_patches)
+            self.assertEqual(
+                len(RecommendedModeKeysStack.fill_slots(bytes(image), mk_spec)),
+                len(image),
+            )
+
+            class _LayeredSample(RecommendedLayeredStack):
+                extra_patches = ("badge-bus", "voice-memory-repeat", "atas-tune")
+
+            layered_patches, layered_upstream = _LayeredSample._prepare_stack(session)
+            self.assertNotIn("build-version", layered_patches)
+            self.assertEqual(layered_patches.count("badge-bus"), 1)
+            self.assertEqual(layered_patches.count("voice-memory-repeat"), 1)
+            self.assertIn("atas-tune", layered_patches)
+            self.assertEqual(layered_upstream, ("ft891_voltmeter", "ft891_bandupdown"))
+
+            # Fail closed on revision mismatch, unknown preset, or missing study_dir.
+            (dist_dir / "11.json").write_text(
+                json.dumps(make_dist(10)), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "does not match filename"):
+                load_latest_distribution(study_dir)
+            with self.assertRaisesRegex(ValueError, "unknown distribution preset"):
+                resolve_distribution_preset(latest, "nonexistent")
+            with self.assertRaisesRegex(
+                AcceptanceConfigError, "study_dir is not configured"
+            ):
+                AcceptanceSession(
+                    stock_main=b"", stock_panel=b"", radiosim_mod=None
+                ).latest_distribution()
 
     def test_watchdog_budget(self):
         args = {"stock_main": b"", "stock_panel": b"", "radiosim_mod": None}
@@ -450,7 +638,7 @@ class AcceptanceHarnessOfflineTests(unittest.TestCase):
         )
         self.assertEqual(
             UPSTREAM_RECOMMENDED,
-            ("ft891_voltmeter", "ft891_bandupdown", "ft891_quickdial_fine"),
+            ("ft891_voltmeter", "ft891_bandupdown"),
         )
         for patch_id, entry in UPSTREAM_PATCHES.items():
             self.assertRegex(entry["file"], r"^ft891_[a-z0-9_-]+\.patch\.json$")

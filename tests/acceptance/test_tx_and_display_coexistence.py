@@ -9,17 +9,17 @@ Page 4 RX restoration over Split VFO-B, and all three Badge Bus clients
 from __future__ import annotations
 
 from tools.acceptance import (
-    RECOMMENDED_LOCAL_PATCHES,
-    UPSTREAM_RECOMMENDED,
     RadioTestCase,
+    RecommendedLayeredStack,
 )
 
 
-class TxArbitrationAndDisplayCoexistenceJourneys(RadioTestCase):
+class TxArbitrationAndDisplayCoexistenceJourneys(
+    RecommendedLayeredStack, RadioTestCase
+):
     """Full Recommended + Badges + Voice Memory Repeat + CAT/Smart ATAS stack."""
 
-    patches = (
-        *RECOMMENDED_LOCAL_PATCHES,
+    extra_patches = (
         "badge-bus",
         "swr-meter",
         "swr-hold",
@@ -28,7 +28,6 @@ class TxArbitrationAndDisplayCoexistenceJourneys(RadioTestCase):
         "atas-tune",
         "cat-atas-tune",
     )
-    upstream_patches = UPSTREAM_RECOMMENDED
 
     def _seed_swr_scale(self) -> None:
         fram = bytearray(self.sim.fram_bytes())
