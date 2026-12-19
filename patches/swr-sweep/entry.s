@@ -290,19 +290,27 @@ _scan_turn:
 	mov.b r0l, @phase:24
 	; Settle an existing dial save while still at the operator's exact
 	; frequency. Never write dirty flags ourselves or flush a scan point.
+	; Stock flush_vfo / beep_error are not guaranteed to preserve ER4-ER6
+	; for key-bus callers (modal_key / function-pages).
 	bsr .Lpending:16
 	beq .Larmed
+	stm.l er4-er6, @-er7
 	jsr @load_rx:24
 	jsr @flush_vfo:24
 	; A full flush can leave the mode/frequency bit pending.
 	bsr .Lpending:16
-	beq .Larmed
+	beq .Larmed_restore
 	jsr @load_rx:24
 	jsr @flush_vfo:24
+.Larmed_restore:
+	ldm.l @er7+, er4-er6
 .Larmed:
 	rts
 .Ldeny:
-	jmp @beep_error:24
+	stm.l er4-er6, @-er7
+	jsr @beep_error:24
+	ldm.l @er7+, er4-er6
+	rts
 
 .Lacquire_pass:
 	mov.l #5, er0
