@@ -53,6 +53,11 @@ in the client manifest, not as overlapping physical RAM allocations. The
 - [Mode & Sideband Select](mode-select/README.md) lets either dial choose a
   mode, band or SSB sideband. With Menu 11-07 on AUTO, each VFO remembers
   its own sideband on each band, including changes made over CAT.
+- [VFO Dial Steps](vfo-dial-steps/README.md) extends Menu `14-02` (SSB),
+  `14-03` (AM), and `14-05` (CW/RTTY/DATA) with `50Hz`, `100Hz`, and
+  `10Hz/1kHz` options (`500 Hz` and `1 kHz` grid-snapped steps with `[FAST]`),
+  caps Clarifier (RIT/XIT) at `≤ 10 Hz`, and keeps CAT `EX1403` and stock
+  rollback compatible.
 - [Favorites](menu-favorites/README.md) recalls three Menu or F-LIST items
   with **F + A/B/C**. Use `FK` v1 over CAT for Shift favorites and,
   without pages or per-mode keys, the plain A/B/C functions.
@@ -184,6 +189,7 @@ conflict is declared, not that every combination has been tested.
 | [`swr-sweep`](swr-sweep/patch.toml) · [test](swr-sweep/bench-card.md) | `0.4.2` | Simulator tested | MAIN: 2940 | 52 | 0 | key-bus, function-pages, lifecycle-bus, scratch-bus, swr-meter, swr-replay, tx-bus | — |
 | [`tx-bus`](tx-bus/patch.toml) · [test](tx-bus/bench-card.md) | `0.4.2` | Simulator tested | MAIN: 944 | 6 | 0 | — | — |
 | [`us-60m-vfo`](us-60m-vfo/patch.toml) · [test](us-60m-vfo/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 556 | 0 | 0 | badge-bus | — |
+| [`vfo-dial-steps`](vfo-dial-steps/patch.toml) · [test](vfo-dial-steps/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 720 | 0 | 0 | — | — |
 | [`voice-memory-repeat`](voice-memory-repeat/patch.toml) · [test](voice-memory-repeat/bench-card.md) | `0.1.1` | Simulator tested | MAIN: 2032 | 22 | 0 | key-bus, lifecycle-bus, badge-bus | — |
 
 ### MAIN bus consumers

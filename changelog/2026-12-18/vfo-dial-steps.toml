@@ -1,0 +1,5 @@
+audience = "operator"
+section = "Added"
+summary = "VFO Dial Steps (vfo-dial-steps): extends Menu 14-02 (SSB), 14-03 (AM), and 14-05 (CW/RTTY/DATA) with 50Hz, 100Hz, and 10Hz/1kHz options (500 Hz / 1 kHz grid-snapped steps with [FAST]), caps Clarifier (RIT/XIT) at <= 10 Hz, preserves stock-compatible CAT EX1403 numbering (0=10Hz, 1=100Hz, 2=50Hz, 3=10Hz/1kHz) with ascending front-panel scroll, and stores all extended bits inside the stock 200-byte menu block (0 B extra RAM, 0 B extra FRAM) for atomic persistence across power cycles, factory resets, Operating Profiles, and stock rollback. Standalone MAIN 01-10 mod. Simulator tested only."
+mods = ["vfo-dial-steps"]
+links = ["https://github.com/rwjblue/ft-891-patches/issues/175"]
