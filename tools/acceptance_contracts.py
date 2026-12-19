@@ -42,6 +42,7 @@ from tools.sim_contracts import (
 SUPPORTED_ACCEPTANCE_CONTRACTS: tuple[str, ...] = (
     "lifecycle-bus",
     "scratch-bus",
+    "key-bus",
 )
 
 OBSERVER_ABI_VERSION = 1
@@ -57,6 +58,66 @@ MAIN_STACK_HI = 0xFFC000
 # Lifecycle-bus RAM (0xFF9090..0xFF9092).
 LC_RAM_START = 0xFF9090
 LC_RAM_END = 0xFF9092
+
+# Key-bus addresses, tables, hooks, and preview bounds (MAIN 01-10).
+KB_RAM_START = 0xFF9016
+KB_RAM_END = 0xFF9017
+KB_KBT1_START = 0x041DFC
+KB_KBT1_END = 0x041E00
+KB_KBT1_MAGIC = b"KBT1"
+KB_SLOTS_START = 0x040000
+KB_SLOTS_END = 0x0402E0
+KB_KEY_EVENT_FLAGS = 0xFF200F
+KB_ACTIVE_KEY_CODE = 0xFF2409
+KB_KEY_HOLD_TIMER = 0xFF240B
+KB_MULTI_STEPS = 0xFF2420
+KB_FRAM_READ_BLOCK = 0x00379C
+KB_FRAM_WRITE_BLOCK = 0x00387C
+KB_APO_TIMER_RESET = 0x02AFD8
+KB_SOFTKEY_FORMAT = 0x0230FE
+KB_MULTI_CONTINUE = 0x00B938
+KB_MULTI_FINISH = 0x00B990
+KB_PREVIEW_ALLOWED_OFFSETS: tuple[tuple[int, int], ...] = (
+    (36, 37),  # op_sub_freq_flags
+    (41, 56),  # op_sub_text_line (15 B)
+    (100, 124),  # op_softkey_0..3 (4 x 6 B)
+)
+KB_PREVIEW_PAYLOAD_WINDOW = 256
+
+# table_name -> (base_addr, slot_count, v11_only)
+KB_TABLES: dict[str, tuple[int, int, bool]] = {
+    "press": (0x040000, 32, False),
+    "short_release": (0x040080, 32, False),
+    "long_hold": (0x040100, 32, False),
+    "multi_press": (0x040180, 32, False),
+    "f_chord": (0x040200, 32, False),
+    "f_preview": (0x040280, 8, False),
+    "modal_key": (0x0402A0, 8, False),
+    "turn": (0x0402C0, 8, True),
+}
+
+# hook_name -> (hook_addr, is_jsr, stock_fallback, modal_phase, v11_only)
+KB_HOOK_SPECS: dict[str, tuple[int, bool, int | None, int | None, bool]] = {
+    "press": (0x00CF28, False, 0x00D23C, 0, False),
+    "short_release": (0x00CFA2, True, 0x00D2C8, 1, False),
+    "long_hold": (0x00CF72, False, 0x00D354, 2, False),
+    "multi_press": (0x00CF8C, False, 0x00D46C, 3, False),
+    "f_preview": (0x022F62, True, None, None, False),
+    "turn": (0x00B932, False, KB_MULTI_CONTINUE, None, True),
+    "repeat": (0x00CF76, False, 0x00D3E0, 4, True),
+    "final": (0x00CFCE, True, 0x00D4F8, 5, True),
+}
+
+KB_HOOK_SYMBOL_NAMES: dict[str, str] = {
+    "press": "_kb_key_press",
+    "short_release": "_kb_short_release",
+    "long_hold": "_kb_long_hold",
+    "multi_press": "_kb_multi_press",
+    "f_preview": "_kb_softkey_preview",
+    "turn": "_kb_turn",
+    "repeat": "_kb_repeat",
+    "final": "_kb_final",
+}
 
 # Function-pages known stock flag exceptions during _fp_event (.Lcancel).
 FP_KEY_FLAGS_ADDR = 0xFF200F
@@ -168,6 +229,33 @@ class ActorPlan:
 
 
 @dataclass(frozen=True)
+class KeyBusHookBinding:
+    """Decoded key-bus hook entry point derived from composed MAIN image bytes."""
+
+    name: str
+    hook_addr: int
+    entry_pc: int
+    is_jsr: bool
+    stock_fallback: int | None
+    phase: int | None
+
+
+@dataclass(frozen=True)
+class KeyBusPlan:
+    """Verified key-bus routing derived from installed version and linked slots."""
+
+    version: str
+    version_tuple: tuple[int, int]
+    has_kbt1: bool
+    hooks: dict[str, KeyBusHookBinding]
+    tables: dict[str, dict[int, tuple[int, str]]]  # table -> slot -> (entry_pc, actor)
+
+    @property
+    def is_v11(self) -> bool:
+        return self.version_tuple >= (1, 1)
+
+
+@dataclass(frozen=True)
 class ComposedContractPlan:
     """Verified contract plan derived directly from the composed MAIN/PANEL images."""
 
@@ -178,17 +266,29 @@ class ComposedContractPlan:
     actors: dict[str, ActorPlan]
     lifecycle_slots: dict[int, tuple[int, str]]  # slot -> (entry_pc, actor_name)
     exceptions: tuple[ContractException, ...]
+    keybus: KeyBusPlan | None = None
+    auxiliary_actors: dict[str, ActorPlan] = field(default_factory=dict)
     max_callback_fg_insns: int = DEFAULT_MAX_CALLBACK_FG_INSNS
     max_callback_stack_bytes: int = DEFAULT_MAX_CALLBACK_STACK_BYTES
     max_wrapper_fg_insns: int = DEFAULT_MAX_WRAPPER_FG_INSNS
     max_wrapper_stack_bytes: int = DEFAULT_MAX_WRAPPER_STACK_BYTES
     require_lifecycle_hit: bool = True
     require_scratch_hit: bool = False
+    require_keybus_hit: bool = False
 
     def resolve_actor(self, pc: int) -> ActorPlan | None:
         for actor in self.actors.values():
             if actor.contains_pc(pc):
                 return actor
+        return None
+
+    def resolve_any_actor(self, pc: int) -> ActorPlan | None:
+        actor = self.resolve_actor(pc)
+        if actor is not None:
+            return actor
+        for aux in self.auxiliary_actors.values():
+            if aux.contains_pc(pc):
+                return aux
         return None
 
     def resolve_actor_name(self, pc: int) -> str | None:
@@ -255,6 +355,17 @@ class ComposedContractPlan:
             add(BOARD_MAIN, W_DEST | W_WRITE, SB_HEADER_START, SB_PAYLOAD_END)
             add(BOARD_MAIN, W_DEST | W_READ, SB_PAYLOAD_START, SB_PAYLOAD_END)
 
+        if "key-bus" in self.contracts and self.keybus is not None:
+            for binding in self.keybus.hooks.values():
+                add(BOARD_MAIN, W_CTRL, binding.hook_addr, binding.hook_addr + 4)
+            # KBT1 is read-only ABI marker data, never executable code.
+            if self.keybus.has_kbt1 or self.keybus.is_v11:
+                add(BOARD_MAIN, W_CTRL, KB_KBT1_START, KB_KBT1_END)
+            # Global destination protection on key-bus RAM (0xFF9016..0xFF9017).
+            add(BOARD_MAIN, W_DEST | W_WRITE, KB_RAM_START, KB_RAM_END)
+            # Track active_key_code reads by key-bus to verify per-key slot dispatch before fallback.
+            add(BOARD_MAIN, W_DEST | W_READ, KB_ACTIVE_KEY_CODE, KB_ACTIVE_KEY_CODE + 1)
+
         # Control & origin-write watches on opted-in providers and live lifecycle subscribers
         for actor in self.actors.values():
             for lo, hi in actor.code_ranges:
@@ -293,6 +404,7 @@ def parse_assert_contracts(raw: Sequence[str] | None) -> tuple[str, ...]:
 def default_contract_exceptions(
     *,
     main_image: bytes | None = None,
+    has_key_bus: bool = False,
     has_function_pages: bool = False,
     has_swr_plot: bool = False,
     has_swr_sweep: bool = False,
@@ -332,6 +444,86 @@ def default_contract_exceptions(
             test_ref="tests/test_acceptance_contracts.py::test_lifecycle_pulse_gating",
         ),
     ]
+    if has_key_bus:
+        excs.extend(
+            [
+                ContractException(
+                    id="stock.main_ram_clear_keybus",
+                    actor="stock:main_ram_clear",
+                    entry_or_phase="*",
+                    access_kind="data_write",
+                    lo=KB_RAM_START,
+                    hi=KB_RAM_END,
+                    value_exact=0,
+                    rationale="Stock MAIN 01-10 main_ram_clear zeroes kb_f_hold_flags (0xff9016) at cold boot.",
+                    test_ref="tests/test_acceptance_contracts.py::test_keybus_modal_priority_fallback_suppression_and_ram_owner",
+                ),
+                ContractException(
+                    id="key-bus.turn_multi_steps",
+                    actor="key-bus",
+                    entry_or_phase="kb_turn",
+                    access_kind="data_write",
+                    lo=KB_MULTI_STEPS,
+                    hi=KB_MULTI_STEPS + 1,
+                    rationale="key-bus _kb_turn executes the displaced stock store `mov.b r0l, @multi_steps:24` (0xff2420) from 0x00b932.",
+                    test_ref="tests/test_acceptance_contracts.py::test_keybus_v11_extended_phases_turn_apo_and_kbt1_data",
+                ),
+                ContractException(
+                    id="key-bus.short_release_suppress_flag",
+                    actor="key-bus",
+                    entry_or_phase="kb_short_release",
+                    access_kind="data_write",
+                    lo=KB_KEY_EVENT_FLAGS,
+                    hi=KB_KEY_EVENT_FLAGS + 1,
+                    rationale="key-bus _kb_short_release sets key_event_flags (0xff200f) bit 0 on consumed short release to suppress stock final release.",
+                    test_ref="tests/test_acceptance_contracts.py::test_keybus_modal_priority_fallback_suppression_and_ram_owner",
+                ),
+                ContractException(
+                    id="key-bus.long_hold_f_timer",
+                    actor="key-bus",
+                    entry_or_phase="kb_long_hold",
+                    access_kind="data_write",
+                    lo=KB_KEY_HOLD_TIMER,
+                    hi=KB_KEY_HOLD_TIMER + 1,
+                    value_exact=200,
+                    rationale="key-bus _kb_long_hold reloads key_hold_timer (0xff240b) with 200 (1.0 s) on the first [F] hold expiry to extend Menu hold to 2.0 s.",
+                    test_ref="tests/test_acceptance_contracts.py::test_keybus_modal_priority_fallback_suppression_and_ram_owner",
+                ),
+                ContractException(
+                    id="key-bus.stock_softkey_format",
+                    actor="key-bus",
+                    entry_or_phase="kb_f_preview",
+                    access_kind="call",
+                    lo=KB_SOFTKEY_FORMAT,
+                    hi=KB_SOFTKEY_FORMAT + 2,
+                    rationale="key-bus _kb_softkey_preview calls the displaced stock panel_format_function_label (0x0230fe) before f_preview slots.",
+                    test_ref="tests/test_acceptance_contracts.py::test_keybus_preview_er2_bounds_and_restored_write_counterexample",
+                ),
+                ContractException(
+                    id="key-bus.stock_apo_reset",
+                    actor="key-bus",
+                    entry_or_phase="kb_turn",
+                    access_kind="call",
+                    lo=KB_APO_TIMER_RESET,
+                    hi=KB_APO_TIMER_RESET + 2,
+                    rationale="key-bus _kb_turn calls stock apo_timer_reset (0x02afd8) before jumping to multi_finish (0x00b990) when a turn handler consumes rotation.",
+                    test_ref="tests/test_acceptance_contracts.py::test_keybus_v11_extended_phases_turn_apo_and_kbt1_data",
+                ),
+            ]
+        )
+        if has_function_pages:
+            excs.append(
+                ContractException(
+                    id="menu-favorites.f_preview_fpa1_lookup",
+                    actor="menu-favorites",
+                    entry_or_phase="kb_f_preview",
+                    access_kind="call",
+                    lo=0x049020,
+                    hi=0x049022,
+                    rationale="menu-favorites _fav_f_preview calls function-pages FPA1 (0x049020) for read-only MODS action label lookup.",
+                    test_ref="tests/test_acceptance_contracts.py::test_keybus_preview_er2_bounds_and_restored_write_counterexample",
+                )
+            )
     if has_function_pages:
         excs.extend(
             [
@@ -631,6 +823,59 @@ def _code_ranges_from_regions(regions: Sequence[Region]) -> tuple[tuple[int, int
     return tuple(sorted(out))
 
 
+def _strip_span(
+    ranges: Sequence[tuple[int, int]], cut_lo: int, cut_hi: int
+) -> tuple[tuple[int, int], ...]:
+    out: list[tuple[int, int]] = []
+    for lo, hi in ranges:
+        if hi <= cut_lo or lo >= cut_hi:
+            out.append((lo, hi))
+        else:
+            if lo < cut_lo:
+                out.append((lo, cut_lo))
+            if hi > cut_hi:
+                out.append((cut_hi, hi))
+    return tuple(out)
+
+
+def _parse_major_minor(version: str) -> tuple[int, int]:
+    parts = version.strip().split(".")
+    try:
+        major = int(parts[0])
+        minor = int(parts[1]) if len(parts) > 1 else 0
+    except (ValueError, IndexError) as exc:
+        raise ValueError(f"invalid semver version {version!r}") from exc
+    return (major, minor)
+
+
+def _decode_h8sx_hook_target(
+    main_image: bytes, hook_addr: int, *, is_jsr: bool, scenario: str, hook_name: str
+) -> int:
+    if hook_addr < 0 or hook_addr + 4 > len(main_image):
+        raise ContractFailure(
+            "image.stale_or_mismatch",
+            f"key-bus {hook_name} hook 0x{hook_addr:06x} out of composed MAIN image bounds",
+            scenario=scenario,
+            board="main",
+            patch="key-bus",
+            addr=hook_addr,
+        )
+    raw = main_image[hook_addr : hook_addr + 4]
+    expected_op = 0x5E if is_jsr else 0x5A
+    if raw[0] != expected_op:
+        raise ContractFailure(
+            "image.stale_or_mismatch",
+            f"key-bus {hook_name} hook at 0x{hook_addr:06x} has opcode 0x{raw[0]:02x}, expected 0x{expected_op:02x}",
+            scenario=scenario,
+            board="main",
+            patch="key-bus",
+            addr=hook_addr,
+            expected=f"0x{expected_op:02x}",
+            actual=f"0x{raw[0]:02x}",
+        )
+    return int.from_bytes(raw[1:4], "big")
+
+
 def build_composed_contract_plan(
     *,
     scenario: str,
@@ -640,6 +885,7 @@ def build_composed_contract_plan(
     panel_image: bytes,
     compiled_by_patch: dict[str, dict[str, list[Region]]],
     overlays: Sequence[ContractOverlaySpec] = (),
+    keybus_version_override: str | None = None,
 ) -> ComposedContractPlan | None:
     """Derive a verified contract plan from the actual composed images.
 
@@ -656,22 +902,53 @@ def build_composed_contract_plan(
     panel_sha = hashlib.sha256(panel_image).hexdigest()
 
     actors: dict[str, ActorPlan] = {}
+    auxiliary_actors: dict[str, ActorPlan] = {}
     exceptions: list[ContractException] = []
+    kb_version: str | None = None
 
-    # Verify every opted-in provider and lifecycle-participating patch in the composed image.
+    # Verify every opted-in provider, lifecycle/workspace/key-bus participant, and
+    # record remaining installed patches as auxiliary actors for accurate FRAM attribution.
     for patch_name in patches:
         spec_path = ROOT / "patches" / patch_name / "patch.toml"
         if not spec_path.is_file():
             continue
         spec = read_spec(spec_path)
+        if patch_name == "key-bus":
+            kb_version = keybus_version_override or spec.version
         is_selected_provider = patch_name in active
         is_lc_subscriber = spec.lifecycle is not None
         is_ws_client = spec.workspace is not None
-        if not (is_selected_provider or is_lc_subscriber or is_ws_client):
-            continue
+        main_target = spec.targets.get("main")
+        is_kb_consumer = (
+            "key-bus" in active
+            and main_target is not None
+            and any(
+                KB_SLOTS_START <= p.address < KB_SLOTS_END for p in main_target.ptrs
+            )
+        )
 
         compiled = compiled_by_patch.get(patch_name, {})
         main_regions = compiled.get("main", [])
+        panel_regions = compiled.get("panel", [])
+
+        if not (
+            is_selected_provider or is_lc_subscriber or is_ws_client or is_kb_consumer
+        ):
+            aux_code = _code_ranges_from_regions(main_regions)
+            aux_ram = tuple(
+                (int(a.start), int(a.end)) for a in spec.allocations.main_ram
+            )
+            aux_fram = tuple((int(a.start), int(a.end)) for a in spec.allocations.fram)
+            if aux_code or aux_fram:
+                auxiliary_actors[patch_name] = ActorPlan(
+                    name=patch_name,
+                    code_ranges=aux_code,
+                    ram_ranges=aux_ram,
+                    fram_ranges=aux_fram,
+                    is_provider=False,
+                )
+            continue
+
         if main_regions:
             _verify_regions_in_image(
                 main_image,
@@ -680,7 +957,6 @@ def build_composed_contract_plan(
                 owner=patch_name,
                 scenario=scenario,
             )
-        panel_regions = compiled.get("panel", [])
         if panel_regions:
             _verify_regions_in_image(
                 panel_image,
@@ -691,6 +967,9 @@ def build_composed_contract_plan(
             )
 
         code_ranges = _code_ranges_from_regions(main_regions)
+        if patch_name == "key-bus":
+            # KBT1 (0x041DFC..0x041E00) is read-only ABI marker data, NEVER executable!
+            code_ranges = _strip_span(code_ranges, KB_KBT1_START, KB_KBT1_END)
         ram_ranges = tuple(
             (int(a.start), int(a.end)) for a in spec.allocations.main_ram
         )
@@ -788,9 +1067,149 @@ def build_composed_contract_plan(
                 )
             lifecycle_slots[slot] = (ptr, matched[0].name)
 
+    # Derive key-bus routing from installed version, hooks, KBT1 marker, and linked slots.
+    keybus_plan: KeyBusPlan | None = None
+    if "key-bus" in active:
+        kb_actor = actors.get("key-bus")
+        if kb_actor is None or kb_version is None:
+            raise ContractFailure(
+                "image.stale_or_mismatch",
+                "key-bus contract selected but key-bus actor could not be derived",
+                scenario=scenario,
+                board="main",
+                patch="key-bus",
+            )
+        ver_tuple = _parse_major_minor(kb_version)
+        is_v11 = ver_tuple >= (1, 1)
+        has_kbt1 = (
+            len(main_image) >= KB_KBT1_END
+            and main_image[KB_KBT1_START:KB_KBT1_END] == KB_KBT1_MAGIC
+        )
+        if is_v11 and not has_kbt1:
+            raise ContractFailure(
+                "image.stale_or_mismatch",
+                f"key-bus {kb_version} requires KBT1 marker at 0x{KB_KBT1_START:06x}..0x{KB_KBT1_END:06x}",
+                scenario=scenario,
+                board="main",
+                patch="key-bus",
+                addr=KB_KBT1_START,
+                expected=KB_KBT1_MAGIC.hex(),
+                actual=main_image[KB_KBT1_START:KB_KBT1_END].hex(),
+            )
+        kb_hooks: dict[str, KeyBusHookBinding] = {}
+        kb_syms = list(kb_actor.symbols)
+        for hook_name, (
+            hook_addr,
+            is_jsr,
+            stock_fallback,
+            phase,
+            v11_only,
+        ) in KB_HOOK_SPECS.items():
+            if v11_only and not is_v11:
+                continue
+            entry_pc = _decode_h8sx_hook_target(
+                main_image,
+                hook_addr,
+                is_jsr=is_jsr,
+                scenario=scenario,
+                hook_name=hook_name,
+            )
+            if KB_KBT1_START <= entry_pc < KB_KBT1_END:
+                raise ContractFailure(
+                    "keybus.kbt1_is_data",
+                    f"key-bus {hook_name} hook at 0x{hook_addr:06x} targets KBT1 data 0x{entry_pc:06x}",
+                    scenario=scenario,
+                    board="main",
+                    patch="key-bus",
+                    pc=entry_pc,
+                )
+            if not kb_actor.contains_pc(entry_pc):
+                raise ContractFailure(
+                    "image.stale_or_mismatch",
+                    f"key-bus {hook_name} hook at 0x{hook_addr:06x} points outside key-bus code (0x{entry_pc:06x})",
+                    scenario=scenario,
+                    board="main",
+                    patch="key-bus",
+                    addr=hook_addr,
+                    pc=entry_pc,
+                )
+            kb_hooks[hook_name] = KeyBusHookBinding(
+                name=hook_name,
+                hook_addr=hook_addr,
+                entry_pc=entry_pc,
+                is_jsr=is_jsr,
+                stock_fallback=stock_fallback,
+                phase=phase,
+            )
+            kb_syms.append((entry_pc, KB_HOOK_SYMBOL_NAMES[hook_name]))
+        actors["key-bus"] = ActorPlan(
+            name=kb_actor.name,
+            code_ranges=kb_actor.code_ranges,
+            ram_ranges=kb_actor.ram_ranges,
+            fram_ranges=kb_actor.fram_ranges,
+            lifecycle_slot=kb_actor.lifecycle_slot,
+            lifecycle_entry=kb_actor.lifecycle_entry,
+            max_scratch_bytes=kb_actor.max_scratch_bytes,
+            scratch_owner_id=kb_actor.scratch_owner_id,
+            is_provider=kb_actor.is_provider,
+            symbols=tuple(sorted(set(kb_syms))),
+        )
+
+        kb_tables: dict[str, dict[int, tuple[int, str]]] = {}
+        for table_name, (base_addr, count, v11_only) in KB_TABLES.items():
+            if v11_only and not is_v11:
+                continue
+            slots: dict[int, tuple[int, str]] = {}
+            for slot in range(count):
+                slot_addr = base_addr + slot * PTR_SIZE
+                ptr = int.from_bytes(
+                    main_image[slot_addr : slot_addr + PTR_SIZE], "big"
+                )
+                if ptr in (0, 0xFFFFFFFF):
+                    continue
+                if KB_KBT1_START <= ptr < KB_KBT1_END:
+                    raise ContractFailure(
+                        "keybus.kbt1_is_data",
+                        f"key-bus {table_name}[{slot}] points into KBT1 data 0x{ptr:06x}",
+                        scenario=scenario,
+                        board="main",
+                        entry=f"{table_name}[{slot}]",
+                        pc=ptr,
+                    )
+                if not (0x040000 <= ptr < 0x060000) or (ptr & 1):
+                    raise ContractFailure(
+                        "exec.unknown_actor",
+                        f"key-bus {table_name}[{slot}] has invalid handler pointer 0x{ptr:08x}",
+                        scenario=scenario,
+                        board="main",
+                        entry=f"{table_name}[{slot}]",
+                        pc=ptr,
+                    )
+                matched = [a for a in actors.values() if a.contains_pc(ptr)]
+                if not matched:
+                    raise ContractFailure(
+                        "exec.unknown_actor",
+                        f"key-bus {table_name}[{slot}] points to unattributed address 0x{ptr:06x}",
+                        scenario=scenario,
+                        board="main",
+                        entry=f"{table_name}[{slot}]",
+                        pc=ptr,
+                    )
+                slots[slot] = (ptr, matched[0].name)
+            kb_tables[table_name] = slots
+
+        keybus_plan = KeyBusPlan(
+            version=kb_version,
+            version_tuple=ver_tuple,
+            has_kbt1=has_kbt1,
+            hooks=kb_hooks,
+            tables=kb_tables,
+        )
+
     exceptions.extend(
         default_contract_exceptions(
             main_image=main_image,
+            has_key_bus=("key-bus" in active),
             has_function_pages=("function-pages" in actors),
             has_swr_plot=("swr-plot" in actors),
             has_swr_sweep=("swr-sweep" in actors),
@@ -806,14 +1225,17 @@ def build_composed_contract_plan(
         actors=actors,
         lifecycle_slots=lifecycle_slots,
         exceptions=tuple(exceptions),
+        keybus=keybus_plan,
+        auxiliary_actors=auxiliary_actors,
         require_lifecycle_hit=("lifecycle-bus" in active),
         require_scratch_hit=("scratch-bus" in active and len(lifecycle_slots) > 0),
+        require_keybus_hit=("key-bus" in active),
     )
 
 
 @dataclass
 class _CallFrame:
-    kind: str  # "lc_wrapper", "stock_sched", "lc_internal", "lc_subscriber", "lc_cancel", "sb_api", "sub_internal", "ws_client", "ws_internal", "ws_external"
+    kind: str  # "lc_wrapper", "stock_sched", "lc_internal", "lc_subscriber", "lc_cancel", "sb_api", "sub_internal", "ws_client", "ws_internal", "ws_external", "ext_service", "kb_dispatch", "kb_internal", "kb_stock_call", "kb_handler", "kb_handler_internal", "kb_handler_ext"
     actor: str
     entry_pc: int
     caller_pc: int
@@ -830,6 +1252,7 @@ class _CallFrame:
     post_stock_ccr: int | None = None
     stock_sched_fg_insns: int = 0
     sub_fg_insns: int = 0
+    ext_fg_insns: int = 0
     stock_sched_calls: int = 0
     slot: int | None = None
     lc_event: int | None = None
@@ -849,6 +1272,28 @@ class _CallFrame:
     inspected_size: int = 0
     inspected_generation: int = 0
     inspected_owner: int = 0
+    # Key-bus dispatch and handler state
+    kb_hook: str | None = None
+    kb_is_jsr: bool = False
+    kb_stock_fallback: int | None = None
+    kb_phase: int | None = None
+    kb_table: str | None = None
+    kb_preview_er2: int | None = None
+    kb_modal_slots_called: list[int] = field(default_factory=list)
+    kb_modal_consumed: bool = False
+    kb_perkey_called: bool = False
+    kb_perkey_consumed: bool = False
+    kb_f_chord_called: bool = False
+    kb_f_chord_consumed: bool = False
+    kb_turn_slots_called: list[int] = field(default_factory=list)
+    kb_turn_consumed: bool = False
+    kb_apo_reset_called: bool = False
+    kb_preview_slots_called: list[int] = field(default_factory=list)
+    kb_preview_stock_called: bool = False
+    kb_short_release_suppressed: bool = False
+    kb_f_hold_cleared: bool = False
+    kb_f_hold_extended: bool = False
+    kb_active_key: int | None = None
 
 
 @dataclass
@@ -877,6 +1322,14 @@ class ContractStats:
     scratch_inspects: int = 0
     scratch_finishes: int = 0
     scratch_confirms: int = 0
+    keybus_dispatches: int = 0
+    keybus_modal_calls: int = 0
+    keybus_perkey_calls: int = 0
+    keybus_f_chord_calls: int = 0
+    keybus_turn_calls: int = 0
+    keybus_preview_calls: int = 0
+    keybus_short_release_suppressed: int = 0
+    keybus_consumed_turns_apo: int = 0
     fram_events: int = 0
     max_callback_fg_insns: int = 0
     max_callback_stack_bytes: int = 0
@@ -923,6 +1376,17 @@ class AcceptanceContractMonitor:
         }
         self._lc_actor = plan.actors.get("lifecycle-bus")
         self._sb_actor = plan.actors.get("scratch-bus")
+        self._kb_actor = plan.actors.get("key-bus")
+        self._kb_hooks_by_addr: dict[int, KeyBusHookBinding] = (
+            {b.hook_addr: b for b in plan.keybus.hooks.values()}
+            if plan.keybus is not None
+            else {}
+        )
+        self._kb_hooks_by_entry: dict[int, KeyBusHookBinding] = (
+            {b.entry_pc: b for b in plan.keybus.hooks.values()}
+            if plan.keybus is not None
+            else {}
+        )
 
     def _fail(
         self,
@@ -1025,6 +1489,13 @@ class AcceptanceContractMonitor:
                 "sub_internal",
                 "ws_client",
                 "ws_internal",
+                "kb_handler",
+                "kb_handler_internal",
+            ):
+                break
+            if (
+                frame.kind in ("kb_handler", "kb_handler_internal")
+                and frame.kb_table == "f_preview"
             ):
                 break
             if frame.inspected_token is not None:
@@ -1066,6 +1537,64 @@ class AcceptanceContractMonitor:
     def _is_scratch_pc(self, pc: int) -> bool:
         return self._sb_actor is not None and self._sb_actor.contains_pc(pc)
 
+    def _is_keybus_pc(self, pc: int) -> bool:
+        return self._kb_actor is not None and self._kb_actor.contains_pc(pc)
+
+    def _active_kb_handler(self) -> _CallFrame | None:
+        if self._irq_depth != 0:
+            return None
+        for frame in reversed(self._frames):
+            if frame.kind == "kb_handler":
+                return frame
+            if frame.kind not in ("kb_handler_internal", "kb_handler_ext", "ws_client"):
+                break
+        return None
+
+    def _enclosing_kb_preview_frame(self) -> _CallFrame | None:
+        if self._irq_depth != 0:
+            return None
+        for frame in reversed(self._frames):
+            if frame.kind == "kb_handler" and frame.kb_table == "f_preview":
+                return frame
+            if frame.kind not in ("kb_handler_internal", "kb_handler_ext"):
+                break
+        return None
+
+    def _active_kb_dispatch(self) -> _CallFrame | None:
+        if self._irq_depth != 0:
+            return None
+        for frame in reversed(self._frames):
+            if frame.kind == "kb_dispatch":
+                return frame
+            if frame.kind not in ("kb_internal", "kb_stock_call"):
+                break
+        return None
+
+    def _active_kb_dispatch_enclosing(self) -> _CallFrame | None:
+        for frame in reversed(self._frames):
+            if frame.kind == "kb_dispatch":
+                return frame
+        return None
+
+    def _check_kbt1_not_executed(self, addr: int, ev: Any, kind: str) -> None:
+        if (
+            "key-bus" in self.plan.contracts
+            and self.plan.keybus is not None
+            and (self.plan.keybus.has_kbt1 or self.plan.keybus.is_v11)
+            and KB_KBT1_START <= addr < KB_KBT1_END
+        ):
+            self._fail(
+                "keybus.kbt1_is_data",
+                f"attempted to execute KBT1 ABI marker data at 0x{addr:06x} ({kind})",
+                ev=ev,
+                patch="key-bus",
+                entry="KBT1",
+                addr=addr,
+                access_kind=kind,
+                expected="KBT1 (0x041dfc..0x041e00) is read-only data, never code",
+                actual=f"{kind} 0x{addr:06x}",
+            )
+
     def _matches_mem_exception(
         self,
         *,
@@ -1101,6 +1630,14 @@ class AcceptanceContractMonitor:
             return "GLOBAL"
         if frame.lc_event is not None:
             return LIFECYCLE_EVENT_NAMES.get(frame.lc_event, f"EVENT_{frame.lc_event}")
+        if frame.kb_hook is not None:
+            return f"kb_{frame.kb_hook}"
+        if frame.kind == "kb_internal":
+            disp = self._active_kb_dispatch()
+            if disp is not None and disp.kb_hook is not None:
+                return f"kb_{disp.kb_hook}"
+        if frame.kb_table is not None:
+            return f"kb_{frame.kb_table}"
         return frame.kind
 
     def feed_all(self, events: Iterable[Any]) -> None:
@@ -1119,6 +1656,7 @@ class AcceptanceContractMonitor:
             return
 
         self._irq_depth = ev.irq_depth
+        self._check_kbt1_not_executed(ev.pc, ev, ev.kind)
         kind = ev.kind
 
         if kind in ("irq", "trap"):
@@ -1149,12 +1687,27 @@ class AcceptanceContractMonitor:
 
     def _handle_fram_event(self, ev: Any) -> None:
         self.stats.fram_events += 1
-        init_actor = self.plan.resolve_actor(ev.initiator_pc)
-        cur_actor = self.plan.resolve_actor(ev.pc)
-        active = self._active_frame()
+        init_actor = self.plan.resolve_any_actor(ev.initiator_pc)
+        cur_actor = self.plan.resolve_any_actor(ev.pc)
         offender = init_actor or cur_actor
-        if offender is None and active is not None:
-            offender = self.plan.actors.get(active.actor)
+        if offender is None:
+            for frame in reversed(self._frames):
+                if frame.kind == "stock_sched":
+                    break
+                # Stock UI dispatch handlers (e.g. key_press_dispatch saving Menu on exit)
+                # own their own FRAM saves; only raw FRAM primitives attribute back to caller.
+                if (
+                    frame.kind == "kb_handler_ext"
+                    and frame.actor == "stock"
+                    and frame.entry_pc not in (KB_FRAM_READ_BLOCK, KB_FRAM_WRITE_BLOCK)
+                ):
+                    break
+                cand = self.plan.actors.get(
+                    frame.actor
+                ) or self.plan.auxiliary_actors.get(frame.actor)
+                if cand is not None:
+                    offender = cand
+                    break
         if offender is None:
             return
         # Any opted-in actor without FRAM allocation covering the accessed address is denied.
@@ -1167,18 +1720,843 @@ class AcceptanceContractMonitor:
                 addr=ev.addr,
                 access_kind=ev.kind,
             )
-        if not offender.owns_fram(ev.addr, 1):
+        if ev.kind in ("fram_read", "fram_write"):
+            if not offender.owns_fram(ev.addr, 1):
+                self._fail(
+                    "fram.unauthorized",
+                    f"{offender.name} initiated unauthorized FRAM {ev.kind} at 0x{ev.addr:04x}",
+                    ev=ev,
+                    patch=offender.name,
+                    addr=ev.addr,
+                    width=1,
+                    access_kind=ev.kind,
+                    expected="declared allocations.fram",
+                    actual=f"FRAM 0x{ev.addr:04x}",
+                )
+        elif not offender.fram_ranges:
             self._fail(
                 "fram.unauthorized",
-                f"{offender.name} initiated unauthorized FRAM {ev.kind} at 0x{ev.addr:04x}",
+                f"{offender.name} issued unauthorized FRAM SPI command {ev.kind}",
                 ev=ev,
                 patch=offender.name,
                 addr=ev.addr,
                 width=1,
                 access_kind=ev.kind,
                 expected="declared allocations.fram",
-                actual=f"FRAM 0x{ev.addr:04x}",
+                actual=ev.kind,
             )
+
+    def _enter_kb_dispatch(
+        self, binding: KeyBusHookBinding, ev: Any, *, is_call: bool
+    ) -> None:
+        if ev.irq_depth > 0:
+            self._fail(
+                "keybus.isr_forbidden",
+                f"ISR (irq_depth={ev.irq_depth}) entered key-bus {binding.name} hook 0x{binding.entry_pc:06x}",
+                ev=ev,
+                patch="key-bus",
+                entry=f"kb_{binding.name}",
+                addr=binding.entry_pc,
+                expected="irq_depth == 0",
+                actual=f"irq_depth={ev.irq_depth}",
+            )
+        if any(
+            f.kind == "kb_dispatch" and f.kb_hook == binding.name for f in self._frames
+        ):
+            self._fail(
+                "keybus.no_recursion",
+                f"re-entrant key-bus dispatch into {binding.name} (0x{binding.entry_pc:06x})",
+                ev=ev,
+                patch="key-bus",
+                entry=f"kb_{binding.name}",
+                addr=binding.entry_pc,
+            )
+        self.stats.keybus_dispatches += 1
+        pre_sp = (
+            (ev.sp + 4) & 0x00FFFFFF if (is_call or binding.name != "turn") else ev.sp
+        )
+        self._frames.append(
+            _CallFrame(
+                kind="kb_dispatch",
+                actor="key-bus",
+                entry_pc=binding.entry_pc,
+                caller_pc=ev.pc,
+                expected_ret_pc=(ev.value if is_call else -1),
+                pre_call_sp=pre_sp,
+                entry_sp=ev.sp,
+                min_sp=ev.sp,
+                entry_fg_insn=ev.fg_insn,
+                entry_total_insn=ev.insn,
+                irq_depth=ev.irq_depth,
+                saved_er4_6=(ev.er[4], ev.er[5], ev.er[6]),
+                saved_er0_6=tuple(ev.er[:7]),
+                kb_hook=binding.name,
+                kb_is_jsr=binding.is_jsr,
+                kb_stock_fallback=binding.stock_fallback,
+                kb_phase=binding.phase,
+            )
+        )
+
+    def _expected_kb_modal_slots(self, hook_name: str) -> tuple[int, ...]:
+        kb = self.plan.keybus
+        if kb is None:
+            return ()
+        modal = kb.tables.get("modal_key", {})
+        if hook_name in ("repeat", "final"):
+            return tuple(sorted(s for s in modal if s >= 4))
+        return tuple(sorted(modal.keys()))
+
+    def _resolve_kb_handler_call(
+        self, disp: _CallFrame, target: int, ev: Any
+    ) -> tuple[str, int, str] | None:
+        kb = self.plan.keybus
+        if kb is None or disp.kb_hook is None:
+            return None
+        hook = disp.kb_hook
+        er0 = ev.er[0]
+        r0l = er0 & 0xFF
+        r0h = (er0 >> 8) & 0xFF
+        er3 = ev.er[3]
+
+        def _match_8slot_table(
+            table_name: str, base_addr: int, called: list[int]
+        ) -> tuple[str, int, str] | None:
+            slots = kb.tables.get(table_name, {})
+            # Tie-break via live er3 post-increment pointer when present (real H8SX code)
+            if base_addr + 4 <= er3 <= base_addr + 32 and (er3 - base_addr) % 4 == 0:
+                slot = (er3 - base_addr) // 4 - 1
+                info = slots.get(slot)
+                if info is not None and info[0] == target:
+                    return (table_name, slot, info[1])
+            # Otherwise pick the next matching slot > last called, or first matching slot
+            last = called[-1] if called else -1
+            cands = [s for s, (pc, _) in sorted(slots.items()) if pc == target]
+            if not cands:
+                return None
+            for s in cands:
+                if s > last:
+                    return (table_name, s, slots[s][1])
+            return (table_name, cands[0], slots[cands[0]][1])
+
+        if hook == "turn":
+            return _match_8slot_table("turn", 0x0402C0, disp.kb_turn_slots_called)
+
+        if hook == "f_preview":
+            return _match_8slot_table(
+                "f_preview", 0x040280, disp.kb_preview_slots_called
+            )
+
+        if hook in ("repeat", "final"):
+            modal_hit = _match_8slot_table(
+                "modal_key", 0x0402A0, disp.kb_modal_slots_called
+            )
+            if modal_hit is not None:
+                return modal_hit
+            # If a buggy 1.1 key-bus called a per-key handler during repeat/final, catch it explicitly!
+            for tbl in (
+                "press",
+                "short_release",
+                "long_hold",
+                "multi_press",
+                "f_chord",
+            ):
+                info = kb.tables.get(tbl, {}).get(r0l)
+                if info is not None and info[0] == target:
+                    return (tbl, r0l, info[1])
+            return None
+
+        # Phases 0..3: press, short_release, long_hold, multi_press
+        # 1) Unambiguous modal_key scan via live er3 pointer
+        if 0x0402A4 <= er3 <= 0x0402C0 and (er3 - 0x0402A0) % 4 == 0:
+            slot = (er3 - 0x0402A0) // 4 - 1
+            info = kb.tables.get("modal_key", {}).get(slot)
+            if info is not None and info[0] == target:
+                return ("modal_key", slot, info[1])
+
+        modal_hit = _match_8slot_table(
+            "modal_key", 0x0402A0, disp.kb_modal_slots_called
+        )
+        f_chord_info = (
+            kb.tables.get("f_chord", {}).get(r0l) if hook == "multi_press" else None
+        )
+        f_chord_hit = (
+            ("f_chord", r0l, f_chord_info[1])
+            if f_chord_info is not None and f_chord_info[0] == target
+            else None
+        )
+        perkey_info = kb.tables.get(hook, {}).get(r0l)
+        perkey_hit = (
+            (hook, r0l, perkey_info[1])
+            if perkey_info is not None and perkey_info[0] == target
+            else None
+        )
+
+        # Prefer modal_key if it matches and per-key/f_chord haven't started (or if only modal matches)
+        if modal_hit is not None:
+            if (f_chord_hit is None and perkey_hit is None) or (
+                not disp.kb_perkey_called
+                and not disp.kb_f_chord_called
+                and r0h == disp.kb_phase
+                and modal_hit[1] not in disp.kb_modal_slots_called
+            ):
+                return modal_hit
+        if f_chord_hit is not None and (
+            perkey_hit is None or not disp.kb_f_chord_called
+        ):
+            return f_chord_hit
+        if perkey_hit is not None:
+            return perkey_hit
+        return modal_hit
+
+    def _validate_and_push_kb_handler(
+        self,
+        disp: _CallFrame,
+        table: str,
+        slot: int,
+        actor_name: str,
+        target: int,
+        ev: Any,
+    ) -> None:
+        hook = disp.kb_hook or ""
+        r0l = ev.er[0] & 0xFF
+        r0h = (ev.er[0] >> 8) & 0xFF
+
+        if hook in ("repeat", "final"):
+            if table != "modal_key" or slot < 4:
+                self._fail(
+                    "keybus.extended_phase_slot",
+                    f"key-bus {hook} (phase {disp.kb_phase}) dispatched to {table}[{slot}] ({actor_name}); only modal_key[4..7] may receive extended phases",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                    expected="modal_key[4..7]",
+                    actual=f"{table}[{slot}]",
+                )
+
+        if table == "modal_key":
+            if disp.kb_perkey_called or disp.kb_f_chord_called:
+                self._fail(
+                    "keybus.modal_priority",
+                    f"key-bus {hook} called modal_key[{slot}] ({actor_name}) after per-key/f_chord handler",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                    expected="modal_key before per-key/f_chord",
+                    actual=f"modal_key[{slot}] after per-key",
+                )
+            if disp.kb_modal_consumed:
+                self._fail(
+                    "keybus.modal_priority",
+                    f"key-bus {hook} continued calling modal_key[{slot}] ({actor_name}) after earlier modal handler consumed event",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                    expected="stop scan on first nonzero modal return",
+                    actual=f"modal_key[{slot}]",
+                )
+            expected_modal = self._expected_kb_modal_slots(hook)
+            next_idx = len(disp.kb_modal_slots_called)
+            if next_idx >= len(expected_modal) or slot != expected_modal[next_idx]:
+                expected_slot = (
+                    expected_modal[next_idx] if next_idx < len(expected_modal) else None
+                )
+                self._fail(
+                    "keybus.slot_order",
+                    f"key-bus {hook} called modal_key[{slot}], expected next populated slot {expected_slot}",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                    expected=f"modal_key[{expected_slot}]",
+                    actual=f"modal_key[{slot}]",
+                )
+            if disp.kb_phase is not None and r0h != disp.kb_phase:
+                self._fail(
+                    "keybus.phase_mismatch",
+                    f"key-bus {hook} passed phase r0h={r0h} to modal_key[{slot}], expected {disp.kb_phase}",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"modal_key[{slot}]",
+                    addr=target,
+                    expected=str(disp.kb_phase),
+                    actual=str(r0h),
+                )
+            if disp.kb_active_key is None:
+                disp.kb_active_key = r0l
+            elif r0l != disp.kb_active_key:
+                self._fail(
+                    "keybus.phase_mismatch",
+                    f"key-bus {hook} passed key r0l={r0l} to modal_key[{slot}] for dispatched active_key_code={disp.kb_active_key}",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"modal_key[{slot}]",
+                    addr=target,
+                    expected=str(disp.kb_active_key),
+                    actual=str(r0l),
+                )
+            disp.kb_modal_slots_called.append(slot)
+            self.stats.keybus_modal_calls += 1
+        elif table == "f_chord":
+            expected_modal = self._expected_kb_modal_slots(hook)
+            if disp.kb_modal_consumed:
+                self._fail(
+                    "keybus.modal_priority",
+                    f"key-bus {hook} called f_chord[{slot}] ({actor_name}) after modal handler consumed event",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                )
+            if tuple(disp.kb_modal_slots_called) != expected_modal:
+                self._fail(
+                    "keybus.modal_priority",
+                    f"key-bus {hook} called f_chord[{slot}] before checking all modal_key slots {expected_modal} (called {tuple(disp.kb_modal_slots_called)})",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                    expected=str(expected_modal),
+                    actual=str(tuple(disp.kb_modal_slots_called)),
+                )
+            if disp.kb_f_chord_called or disp.kb_f_chord_consumed:
+                self._fail(
+                    "keybus.consumption_fallback",
+                    f"key-bus {hook} called f_chord[{slot}] ({actor_name}) more than once in the same dispatch",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                    expected="at most one f_chord call per dispatch",
+                    actual=f"repeated f_chord[{slot}]",
+                )
+            if disp.kb_perkey_called:
+                self._fail(
+                    "keybus.slot_order",
+                    f"key-bus {hook} called f_chord[{slot}] after multi_press per-key handler",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                )
+            if disp.kb_active_key != 1:
+                self._fail(
+                    "keybus.phase_mismatch",
+                    f"key-bus {hook} called f_chord[{slot}] ({actor_name}) with active_key_code={disp.kb_active_key}, expected 1 ([F])",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"f_chord[{slot}]",
+                    addr=target,
+                    expected="active_key_code=1 ([F])",
+                    actual=str(disp.kb_active_key),
+                )
+            if slot == 1 or r0l != slot:
+                self._fail(
+                    "keybus.phase_mismatch",
+                    f"key-bus {hook} passed key r0l={r0l} to f_chord[{slot}]",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"f_chord[{slot}]",
+                    addr=target,
+                    expected=f"slot != 1 and r0l == {slot}",
+                    actual=f"slot={slot}, r0l={r0l}",
+                )
+            disp.kb_f_chord_called = True
+            self.stats.keybus_f_chord_calls += 1
+        elif table in ("press", "short_release", "long_hold", "multi_press"):
+            expected_modal = self._expected_kb_modal_slots(hook)
+            if disp.kb_modal_consumed or disp.kb_f_chord_consumed:
+                self._fail(
+                    "keybus.modal_priority",
+                    f"key-bus {hook} called {table}[{slot}] ({actor_name}) after higher-priority handler consumed event",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                )
+            if disp.kb_perkey_called or disp.kb_perkey_consumed:
+                self._fail(
+                    "keybus.consumption_fallback",
+                    f"key-bus {hook} called {table}[{slot}] ({actor_name}) more than once in the same dispatch",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                    expected="at most one per-key handler call per dispatch",
+                    actual=f"repeated {table}[{slot}]",
+                )
+            if tuple(disp.kb_modal_slots_called) != expected_modal:
+                self._fail(
+                    "keybus.modal_priority",
+                    f"key-bus {hook} called {table}[{slot}] before checking all modal_key slots {expected_modal} (called {tuple(disp.kb_modal_slots_called)})",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"kb_{hook}",
+                    addr=target,
+                    expected=str(expected_modal),
+                    actual=str(tuple(disp.kb_modal_slots_called)),
+                )
+            if r0l != slot:
+                self._fail(
+                    "keybus.phase_mismatch",
+                    f"key-bus {hook} passed key r0l={r0l} to {table}[{slot}]",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"{table}[{slot}]",
+                    addr=target,
+                    expected=str(slot),
+                    actual=str(r0l),
+                )
+            if disp.kb_active_key is not None and slot != disp.kb_active_key:
+                self._fail(
+                    "keybus.phase_mismatch",
+                    f"key-bus {hook} called {table}[{slot}] for dispatched active_key_code={disp.kb_active_key}",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"{table}[{slot}]",
+                    addr=target,
+                    expected=f"{table}[{disp.kb_active_key}]",
+                    actual=f"{table}[{slot}]",
+                )
+            disp.kb_perkey_called = True
+            self.stats.keybus_perkey_calls += 1
+        elif table == "turn":
+            if disp.kb_turn_consumed:
+                self._fail(
+                    "keybus.consumption_fallback",
+                    f"key-bus turn continued calling turn[{slot}] ({actor_name}) after earlier turn handler consumed rotation",
+                    ev=ev,
+                    patch="key-bus",
+                    entry="kb_turn",
+                    addr=target,
+                )
+            expected_turns = (
+                tuple(sorted(self.plan.keybus.tables.get("turn", {}).keys()))
+                if self.plan.keybus is not None
+                else ()
+            )
+            next_idx = len(disp.kb_turn_slots_called)
+            if next_idx >= len(expected_turns) or slot != expected_turns[next_idx]:
+                expected_slot = (
+                    expected_turns[next_idx] if next_idx < len(expected_turns) else None
+                )
+                self._fail(
+                    "keybus.slot_order",
+                    f"key-bus turn called turn[{slot}], expected next populated slot {expected_slot}",
+                    ev=ev,
+                    patch="key-bus",
+                    entry="kb_turn",
+                    addr=target,
+                    expected=f"turn[{expected_slot}]",
+                    actual=f"turn[{slot}]",
+                )
+            if r0h not in (0, 4):
+                self._fail(
+                    "keybus.phase_mismatch",
+                    f"key-bus turn passed invalid direction r0h={r0h} to turn[{slot}] (expected 0 forward or 4 reverse)",
+                    ev=ev,
+                    patch="key-bus",
+                    entry=f"turn[{slot}]",
+                    addr=target,
+                    expected="0 or 4",
+                    actual=str(r0h),
+                )
+            disp.kb_turn_slots_called.append(slot)
+            self.stats.keybus_turn_calls += 1
+        elif table == "f_preview":
+            if not disp.kb_preview_stock_called:
+                self._fail(
+                    "keybus.preview_order",
+                    f"key-bus _kb_softkey_preview called f_preview[{slot}] ({actor_name}) before stock panel_format_function_label",
+                    ev=ev,
+                    patch="key-bus",
+                    entry="kb_f_preview",
+                    addr=target,
+                )
+            expected_prev = (
+                tuple(sorted(self.plan.keybus.tables.get("f_preview", {}).keys()))
+                if self.plan.keybus is not None
+                else ()
+            )
+            next_idx = len(disp.kb_preview_slots_called)
+            if next_idx >= len(expected_prev) or slot != expected_prev[next_idx]:
+                expected_slot = (
+                    expected_prev[next_idx] if next_idx < len(expected_prev) else None
+                )
+                self._fail(
+                    "keybus.slot_order",
+                    f"key-bus f_preview called slot {slot}, expected next populated slot {expected_slot}",
+                    ev=ev,
+                    patch="key-bus",
+                    entry="kb_f_preview",
+                    addr=target,
+                    expected=f"f_preview[{expected_slot}]",
+                    actual=f"f_preview[{slot}]",
+                )
+            if disp.post_stock_er is not None:
+                expected_er2 = (disp.post_stock_er[2] - 124) & 0x00FFFFFF
+                actual_er2 = ev.er[2] & 0x00FFFFFF
+                if actual_er2 != expected_er2:
+                    self._fail(
+                        "keybus.preview_bounds",
+                        f"key-bus passed ER2=0x{actual_er2:06x} to f_preview[{slot}] ({actor_name}), expected payload base 0x{expected_er2:06x}",
+                        ev=ev,
+                        patch="key-bus",
+                        entry=f"f_preview[{slot}]",
+                        addr=target,
+                        expected=f"0x{expected_er2:06x}",
+                        actual=f"0x{actual_er2:06x}",
+                    )
+            disp.kb_preview_slots_called.append(slot)
+            self.stats.keybus_preview_calls += 1
+
+        self._revoke_all_inspections()
+        self._frames.append(
+            _CallFrame(
+                kind="kb_handler",
+                actor=actor_name,
+                entry_pc=target,
+                caller_pc=ev.pc,
+                expected_ret_pc=ev.value,
+                pre_call_sp=(ev.sp + 4) & 0x00FFFFFF,
+                entry_sp=ev.sp,
+                min_sp=ev.sp,
+                entry_fg_insn=ev.fg_insn,
+                entry_total_insn=ev.insn,
+                irq_depth=ev.irq_depth,
+                saved_er4_6=(ev.er[4], ev.er[5], ev.er[6]),
+                slot=slot,
+                kb_table=table,
+                kb_phase=disp.kb_phase,
+                kb_preview_er2=(ev.er[2] if table == "f_preview" else None),
+            )
+        )
+
+    def _finish_kb_dispatch_fallback_jump(
+        self, disp: _CallFrame, target: int, ev: Any
+    ) -> None:
+        hook = disp.kb_hook or ""
+        if ev.sp != disp.entry_sp:
+            self._fail(
+                "keybus.abi_regs",
+                f"key-bus {hook} jumped to 0x{target:06x} with unbalanced SP 0x{ev.sp:06x} != entry SP 0x{disp.entry_sp:06x}",
+                ev=ev,
+                patch="key-bus",
+                entry=f"kb_{hook}",
+                addr=target,
+                expected=f"0x{disp.entry_sp:06x}",
+                actual=f"0x{ev.sp:06x}",
+            )
+
+        if hook == "turn":
+            if target == KB_MULTI_CONTINUE:
+                if disp.kb_turn_consumed:
+                    self._fail(
+                        "keybus.consumption_fallback",
+                        "key-bus _kb_turn fell through to stock multi_continue (0x00b938) after a turn handler consumed rotation",
+                        ev=ev,
+                        patch="key-bus",
+                        entry="kb_turn",
+                        addr=target,
+                        expected="jmp multi_finish (0x00b990)",
+                        actual="jmp multi_continue (0x00b938)",
+                    )
+                expected_turns = (
+                    tuple(sorted(self.plan.keybus.tables.get("turn", {}).keys()))
+                    if self.plan.keybus is not None
+                    else ()
+                )
+                if tuple(disp.kb_turn_slots_called) != expected_turns:
+                    self._fail(
+                        "keybus.slot_order",
+                        f"key-bus _kb_turn fell through after checking slots {tuple(disp.kb_turn_slots_called)}, expected {expected_turns}",
+                        ev=ev,
+                        patch="key-bus",
+                        entry="kb_turn",
+                        addr=target,
+                        expected=str(expected_turns),
+                        actual=str(tuple(disp.kb_turn_slots_called)),
+                    )
+                if disp.saved_er0_6 and tuple(ev.er[:7]) != disp.saved_er0_6:
+                    self._fail(
+                        "keybus.abi_regs",
+                        "key-bus _kb_turn clobbered ER0..ER6 before stock fallback",
+                        ev=ev,
+                        patch="key-bus",
+                        entry="kb_turn",
+                        expected=str(tuple(f"0x{x:08x}" for x in disp.saved_er0_6)),
+                        actual=str(tuple(f"0x{x:08x}" for x in ev.er[:7])),
+                    )
+                self._frames.pop()
+                return
+            if target == KB_MULTI_FINISH:
+                if not disp.kb_turn_consumed:
+                    self._fail(
+                        "keybus.consumption_fallback",
+                        "key-bus _kb_turn jumped to multi_finish (0x00b990) without any turn handler consuming rotation",
+                        ev=ev,
+                        patch="key-bus",
+                        entry="kb_turn",
+                        addr=target,
+                        expected="jmp multi_continue (0x00b938)",
+                        actual="jmp multi_finish (0x00b990)",
+                    )
+                if not disp.kb_apo_reset_called:
+                    self._fail(
+                        "keybus.turn_apo_required",
+                        "key-bus _kb_turn consumed rotation and jumped to multi_finish (0x00b990) without calling apo_timer_reset (0x02afd8)",
+                        ev=ev,
+                        patch="key-bus",
+                        entry="kb_turn",
+                        addr=target,
+                        expected="jsr apo_timer_reset (0x02afd8) before multi_finish",
+                        actual="no apo_timer_reset call",
+                    )
+                if (ev.er[4], ev.er[5], ev.er[6]) != disp.saved_er4_6:
+                    self._fail(
+                        "keybus.abi_regs",
+                        "key-bus _kb_turn clobbered ER4..ER6 before multi_finish",
+                        ev=ev,
+                        patch="key-bus",
+                        entry="kb_turn",
+                        expected=str(tuple(f"0x{x:08x}" for x in disp.saved_er4_6)),
+                        actual=str(tuple(f"0x{x:08x}" for x in ev.er[4:7])),
+                    )
+                self.stats.keybus_consumed_turns_apo += 1
+                self._frames.pop()
+                return
+            self._fail(
+                "exec.unexpected_call",
+                f"key-bus _kb_turn jumped to unexpected target 0x{target:06x}",
+                ev=ev,
+                patch="key-bus",
+                entry="kb_turn",
+                addr=target,
+                access_kind="jump",
+            )
+
+        if disp.kb_stock_fallback is None or target != disp.kb_stock_fallback:
+            self._fail(
+                "exec.unexpected_call",
+                f"key-bus {hook} jumped to unexpected target 0x{target:06x} (expected stock fallback 0x{disp.kb_stock_fallback or 0:06x})",
+                ev=ev,
+                patch="key-bus",
+                entry=f"kb_{hook}",
+                addr=target,
+                access_kind="jump",
+            )
+        if (
+            disp.kb_modal_consumed
+            or disp.kb_f_chord_consumed
+            or disp.kb_perkey_consumed
+        ):
+            self._fail(
+                "keybus.consumption_fallback",
+                f"key-bus {hook} fell through to stock 0x{target:06x} after a handler consumed the event",
+                ev=ev,
+                patch="key-bus",
+                entry=f"kb_{hook}",
+                addr=target,
+                expected="return without stock fallback",
+                actual=f"jmp 0x{target:06x}",
+            )
+        expected_modal = self._expected_kb_modal_slots(hook)
+        if tuple(disp.kb_modal_slots_called) != expected_modal:
+            self._fail(
+                "keybus.modal_priority",
+                f"key-bus {hook} fell through to stock after checking modal_key slots {tuple(disp.kb_modal_slots_called)}, expected {expected_modal}",
+                ev=ev,
+                patch="key-bus",
+                entry=f"kb_{hook}",
+                addr=target,
+                expected=str(expected_modal),
+                actual=str(tuple(disp.kb_modal_slots_called)),
+            )
+        if (
+            hook in ("press", "short_release", "long_hold", "multi_press")
+            and disp.kb_active_key is not None
+            and self.plan.keybus is not None
+            and disp.kb_active_key in self.plan.keybus.tables.get(hook, {})
+            and not disp.kb_perkey_called
+        ):
+            self._fail(
+                "keybus.slot_order",
+                f"key-bus {hook} fell through to stock 0x{target:06x} without calling populated {hook}[{disp.kb_active_key}]",
+                ev=ev,
+                patch="key-bus",
+                entry=f"kb_{hook}",
+                addr=target,
+                expected=f"{hook}[{disp.kb_active_key}] called before stock fallback",
+                actual="skipped per-key slot",
+            )
+        if disp.saved_er0_6 and tuple(ev.er[:7]) != disp.saved_er0_6:
+            self._fail(
+                "keybus.abi_regs",
+                f"key-bus {hook} clobbered ER0..ER6 before stock fallback",
+                ev=ev,
+                patch="key-bus",
+                entry=f"kb_{hook}",
+                expected=str(tuple(f"0x{x:08x}" for x in disp.saved_er0_6)),
+                actual=str(tuple(f"0x{x:08x}" for x in ev.er[:7])),
+            )
+        self._frames.pop()
+
+    def _finish_kb_dispatch_return(self, disp: _CallFrame, ev: Any) -> None:
+        hook = disp.kb_hook or ""
+        if hook == "turn":
+            self._fail(
+                "keybus.consumption_fallback",
+                "key-bus _kb_turn returned via RTS instead of jumping to multi_continue or multi_finish",
+                ev=ev,
+                patch="key-bus",
+                entry="kb_turn",
+            )
+        if hook == "f_preview":
+            if not disp.kb_preview_stock_called:
+                self._fail(
+                    "keybus.preview_order",
+                    "key-bus _kb_softkey_preview returned without calling stock panel_format_function_label",
+                    ev=ev,
+                    patch="key-bus",
+                    entry="kb_f_preview",
+                )
+            if disp.kb_preview_slots_called:
+                expected_prev = (
+                    tuple(sorted(self.plan.keybus.tables.get("f_preview", {}).keys()))
+                    if self.plan.keybus is not None
+                    else ()
+                )
+                if tuple(disp.kb_preview_slots_called) != expected_prev:
+                    self._fail(
+                        "keybus.slot_order",
+                        f"key-bus _kb_softkey_preview called slots {tuple(disp.kb_preview_slots_called)}, expected {expected_prev}",
+                        ev=ev,
+                        patch="key-bus",
+                        entry="kb_f_preview",
+                        expected=str(expected_prev),
+                        actual=str(tuple(disp.kb_preview_slots_called)),
+                    )
+            if (
+                disp.post_stock_er is not None
+                and tuple(ev.er[:7]) != disp.post_stock_er
+            ):
+                self._fail(
+                    "keybus.abi_regs",
+                    "key-bus _kb_softkey_preview clobbered post-stock ER0..ER6",
+                    ev=ev,
+                    patch="key-bus",
+                    entry="kb_f_preview",
+                    expected=str(tuple(f"0x{x:08x}" for x in disp.post_stock_er)),
+                    actual=str(tuple(f"0x{x:08x}" for x in ev.er[:7])),
+                )
+            return
+
+        handler_consumed = (
+            disp.kb_modal_consumed
+            or disp.kb_f_chord_consumed
+            or disp.kb_perkey_consumed
+        )
+        expected_modal = self._expected_kb_modal_slots(hook)
+        modal_complete = tuple(disp.kb_modal_slots_called) == expected_modal
+        builtin_consumed = (
+            disp.kb_active_key == 1
+            and modal_complete
+            and (
+                (hook == "long_hold" and disp.kb_f_hold_extended)
+                or (
+                    hook == "short_release"
+                    and disp.kb_f_hold_cleared
+                    and disp.kb_short_release_suppressed
+                )
+            )
+        )
+        if not (handler_consumed or builtin_consumed):
+            self._fail(
+                "keybus.consumption_fallback",
+                f"key-bus {hook} returned without falling through to stock 0x{disp.kb_stock_fallback or 0:06x} even though no handler consumed the event",
+                ev=ev,
+                patch="key-bus",
+                entry=f"kb_{hook}",
+                expected=f"jmp 0x{disp.kb_stock_fallback or 0:06x}",
+                actual="rts (dropped)",
+            )
+        if hook == "short_release":
+            if not disp.kb_short_release_suppressed:
+                self._fail(
+                    "keybus.short_release_suppression",
+                    "key-bus _kb_short_release consumed release without setting key_event_flags (0xff200f) bit 0 to suppress stock final release",
+                    ev=ev,
+                    patch="key-bus",
+                    entry="kb_short_release",
+                    expected="key_event_flags bit 0 set",
+                    actual="bit 0 not written",
+                )
+            self.stats.keybus_short_release_suppressed += 1
+        if disp.saved_er0_6 and tuple(ev.er[:7]) != disp.saved_er0_6:
+            self._fail(
+                "keybus.abi_regs",
+                f"key-bus {hook} clobbered ER0..ER6 on consumed return",
+                ev=ev,
+                patch="key-bus",
+                entry=f"kb_{hook}",
+                expected=str(tuple(f"0x{x:08x}" for x in disp.saved_er0_6)),
+                actual=str(tuple(f"0x{x:08x}" for x in ev.er[:7])),
+            )
+
+    def _finish_kb_handler_return(self, frame: _CallFrame, ev: Any) -> None:
+        cur_er4_6 = (ev.er[4], ev.er[5], ev.er[6])
+        if cur_er4_6 != frame.saved_er4_6:
+            self._fail(
+                "keybus.abi_regs",
+                f"{frame.actor} ({frame.kb_table}[{frame.slot}]) clobbered callee-saved ER4..ER6",
+                ev=ev,
+                patch=frame.actor,
+                entry=f"{frame.kb_table}[{frame.slot}]",
+                expected=str(tuple(f"0x{x:08x}" for x in frame.saved_er4_6)),
+                actual=str(tuple(f"0x{x:08x}" for x in cur_er4_6)),
+            )
+        max_stack = max(0, frame.pre_call_sp - frame.min_sp)
+        own_fg_insns = max(0, (ev.fg_insn - frame.entry_fg_insn) - frame.ext_fg_insns)
+        if own_fg_insns > self.stats.max_callback_fg_insns:
+            self.stats.max_callback_fg_insns = own_fg_insns
+        if max_stack > self.stats.max_callback_stack_bytes:
+            self.stats.max_callback_stack_bytes = max_stack
+        if own_fg_insns > self.plan.max_callback_fg_insns:
+            self._fail(
+                "keybus.budget",
+                f"{frame.actor} ({frame.kb_table}[{frame.slot}]) ran {own_fg_insns} fg insns > limit {self.plan.max_callback_fg_insns}",
+                ev=ev,
+                patch=frame.actor,
+                entry=f"{frame.kb_table}[{frame.slot}]",
+                expected=f"<= {self.plan.max_callback_fg_insns} fg insns",
+                actual=f"{own_fg_insns} fg insns",
+            )
+        if max_stack > self.plan.max_callback_stack_bytes:
+            self._fail(
+                "stack.overrun",
+                f"{frame.actor} ({frame.kb_table}[{frame.slot}]) stack {max_stack} B > limit {self.plan.max_callback_stack_bytes} B",
+                ev=ev,
+                patch=frame.actor,
+                entry=f"{frame.kb_table}[{frame.slot}]",
+                expected=f"<= {self.plan.max_callback_stack_bytes} B",
+                actual=f"{max_stack} B",
+            )
+        disp = self._active_kb_dispatch()
+        if disp is None:
+            return
+        consumed = (ev.er[0] & 0xFF) != 0
+        if not consumed:
+            return
+        if frame.kb_table == "modal_key":
+            disp.kb_modal_consumed = True
+        elif frame.kb_table == "f_chord":
+            disp.kb_f_chord_consumed = True
+        elif frame.kb_table in ("press", "short_release", "long_hold", "multi_press"):
+            disp.kb_perkey_consumed = True
+        elif frame.kb_table == "turn":
+            disp.kb_turn_consumed = True
 
     def _handle_call(self, ev: Any) -> None:
         caller_pc = ev.pc
@@ -1188,18 +2566,25 @@ class AcceptanceContractMonitor:
         er0 = ev.er[0]
         er4_6 = (ev.er[4], ev.er[5], ev.er[6])
 
+        self._check_kbt1_not_executed(target, ev, "call")
+
         # 1) ISR guard: foreground-only services MUST NEVER be called at irq_depth > 0.
         if ev.irq_depth > 0:
             if (
                 target == LC_CANCEL_ENTRY
                 or self._is_lifecycle_pc(target)
                 or self._is_scratch_pc(target)
+                or self._is_keybus_pc(target)
                 or target in self._slot_by_entry
             ):
+                if self._is_scratch_pc(target):
+                    rule = "scratch.isr_forbidden"
+                elif self._is_keybus_pc(target):
+                    rule = "keybus.isr_forbidden"
+                else:
+                    rule = "lifecycle.isr_forbidden"
                 self._fail(
-                    "lifecycle.isr_forbidden"
-                    if not self._is_scratch_pc(target)
-                    else "scratch.isr_forbidden",
+                    rule,
                     f"ISR (irq_depth={ev.irq_depth}) called foreground-only entry 0x{target:06x}",
                     ev=ev,
                     addr=target,
@@ -1207,6 +2592,97 @@ class AcceptanceContractMonitor:
                     expected="irq_depth == 0",
                     actual=f"irq_depth={ev.irq_depth}",
                 )
+
+        # 1b) JSR hook entry into key-bus (_kb_short_release, _kb_final, _kb_softkey_preview)
+        if "key-bus" in self.plan.contracts and self.plan.keybus is not None:
+            kb_binding = self._kb_hooks_by_addr.get(caller_pc)
+            if (
+                kb_binding is not None
+                and kb_binding.is_jsr
+                and target == kb_binding.entry_pc
+            ):
+                self._enter_kb_dispatch(kb_binding, ev, is_call=True)
+                return
+
+        # 1c) Calls made directly by key-bus during an active kb_dispatch / kb_internal frame
+        kb_disp = self._active_kb_dispatch()
+        if (
+            kb_disp is not None
+            and "key-bus" in self.plan.contracts
+            and self._is_keybus_pc(caller_pc)
+        ):
+            if self._is_keybus_pc(target):
+                self._frames.append(
+                    _CallFrame(
+                        kind="kb_internal",
+                        actor="key-bus",
+                        entry_pc=target,
+                        caller_pc=caller_pc,
+                        expected_ret_pc=ret_pc,
+                        pre_call_sp=pre_call_sp,
+                        entry_sp=ev.sp,
+                        min_sp=ev.sp,
+                        entry_fg_insn=ev.fg_insn,
+                        entry_total_insn=ev.insn,
+                        irq_depth=ev.irq_depth,
+                        saved_er4_6=er4_6,
+                    )
+                )
+                return
+            if kb_disp.kb_hook == "f_preview" and target == KB_SOFTKEY_FORMAT:
+                kb_disp.kb_preview_stock_called = True
+                self._frames.append(
+                    _CallFrame(
+                        kind="kb_stock_call",
+                        actor="stock",
+                        entry_pc=target,
+                        caller_pc=caller_pc,
+                        expected_ret_pc=ret_pc,
+                        pre_call_sp=pre_call_sp,
+                        entry_sp=ev.sp,
+                        min_sp=ev.sp,
+                        entry_fg_insn=ev.fg_insn,
+                        entry_total_insn=ev.insn,
+                        irq_depth=ev.irq_depth,
+                        saved_er4_6=er4_6,
+                    )
+                )
+                return
+            if kb_disp.kb_hook == "turn" and target == KB_APO_TIMER_RESET:
+                kb_disp.kb_apo_reset_called = True
+                self._frames.append(
+                    _CallFrame(
+                        kind="kb_stock_call",
+                        actor="stock",
+                        entry_pc=target,
+                        caller_pc=caller_pc,
+                        expected_ret_pc=ret_pc,
+                        pre_call_sp=pre_call_sp,
+                        entry_sp=ev.sp,
+                        min_sp=ev.sp,
+                        entry_fg_insn=ev.fg_insn,
+                        entry_total_insn=ev.insn,
+                        irq_depth=ev.irq_depth,
+                        saved_er4_6=er4_6,
+                    )
+                )
+                return
+            resolved = self._resolve_kb_handler_call(kb_disp, target, ev)
+            if resolved is not None:
+                tbl_name, slot_idx, actor_name = resolved
+                self._validate_and_push_kb_handler(
+                    kb_disp, tbl_name, slot_idx, actor_name, target, ev
+                )
+                return
+            self._fail(
+                "exec.unexpected_call",
+                f"key-bus ({self._phase_label(kb_disp)}) called unexpected target 0x{target:06x}",
+                ev=ev,
+                patch="key-bus",
+                entry=self._phase_label(kb_disp),
+                addr=target,
+                access_kind="call",
+            )
 
         # 2) Entry into _lc_cancel (0x48220)
         if "lifecycle-bus" in self.plan.contracts and target == LC_CANCEL_ENTRY:
@@ -1548,6 +3024,20 @@ class AcceptanceContractMonitor:
             elif api_name == "confirm":
                 self.stats.scratch_confirms += 1
             active_caller = self._active_frame()
+            if (
+                active_caller is not None
+                and active_caller.kind in ("kb_handler", "kb_handler_internal")
+                and active_caller.kb_table == "f_preview"
+            ):
+                self._fail(
+                    "exec.unexpected_call",
+                    f"{active_caller.actor} (kb_f_preview) called unexpected external target 0x{target:06x}",
+                    ev=ev,
+                    patch=active_caller.actor,
+                    entry="kb_f_preview",
+                    addr=target,
+                    access_kind="call",
+                )
             self._frames.append(
                 _CallFrame(
                     kind="sb_api",
@@ -1637,7 +3127,100 @@ class AcceptanceContractMonitor:
                 access_kind="call",
             )
 
-        # 7b) Calls originating inside a foreground workspace-client invocation
+        # 7b) Calls originating inside a key-bus handler invocation
+        if active is not None and active.kind in ("kb_handler", "kb_handler_internal"):
+            actor_plan = self.plan.actors.get(active.actor)
+            if actor_plan is not None and actor_plan.contains_pc(target):
+                self._frames.append(
+                    _CallFrame(
+                        kind="kb_handler_internal",
+                        actor=active.actor,
+                        entry_pc=target,
+                        caller_pc=caller_pc,
+                        expected_ret_pc=ret_pc,
+                        pre_call_sp=pre_call_sp,
+                        entry_sp=ev.sp,
+                        min_sp=ev.sp,
+                        entry_fg_insn=ev.fg_insn,
+                        entry_total_insn=ev.insn,
+                        irq_depth=ev.irq_depth,
+                        saved_er4_6=er4_6,
+                        slot=active.slot,
+                        kb_table=active.kb_table,
+                        kb_phase=active.kb_phase,
+                        kb_preview_er2=active.kb_preview_er2,
+                    )
+                )
+                return
+            if (
+                ev.irq_depth == 0
+                and active.kb_table != "f_preview"
+                and "scratch-bus" in self.plan.contracts
+            ):
+                target_actor = self.plan.resolve_actor(target)
+                if (
+                    target_actor is not None
+                    and target_actor.max_scratch_bytes > 0
+                    and not target_actor.contains_pc(caller_pc)
+                ):
+                    self._revoke_all_inspections()
+                    self._frames.append(
+                        _CallFrame(
+                            kind="ws_client",
+                            actor=target_actor.name,
+                            entry_pc=target,
+                            caller_pc=caller_pc,
+                            expected_ret_pc=ret_pc,
+                            pre_call_sp=pre_call_sp,
+                            entry_sp=ev.sp,
+                            min_sp=ev.sp,
+                            entry_fg_insn=ev.fg_insn,
+                            entry_total_insn=ev.insn,
+                            irq_depth=ev.irq_depth,
+                            saved_er4_6=er4_6,
+                        )
+                    )
+                    return
+            if active.kb_table == "f_preview":
+                # f_preview callbacks may only call stock fram_read_block (read-only cache load)
+                # or explicitly named read-only lookup exceptions; never arbitrary helpers!
+                if target != KB_FRAM_READ_BLOCK and not self._matches_edge_exception(
+                    actor=active.actor,
+                    phase="kb_f_preview",
+                    kind="call",
+                    target=target,
+                ):
+                    self._fail(
+                        "exec.unexpected_call",
+                        f"{active.actor} (kb_f_preview) called unexpected external target 0x{target:06x}",
+                        ev=ev,
+                        patch=active.actor,
+                        entry="kb_f_preview",
+                        addr=target,
+                        access_kind="call",
+                    )
+            self._revoke_all_inspections()
+            any_target = self.plan.resolve_any_actor(target)
+            ext_actor = any_target.name if any_target is not None else "stock"
+            self._frames.append(
+                _CallFrame(
+                    kind="kb_handler_ext",
+                    actor=ext_actor,
+                    entry_pc=target,
+                    caller_pc=caller_pc,
+                    expected_ret_pc=ret_pc,
+                    pre_call_sp=pre_call_sp,
+                    entry_sp=ev.sp,
+                    min_sp=ev.sp,
+                    entry_fg_insn=ev.fg_insn,
+                    entry_total_insn=ev.insn,
+                    irq_depth=ev.irq_depth,
+                    saved_er4_6=er4_6,
+                )
+            )
+            return
+
+        # 7c) Calls originating inside a foreground workspace-client invocation
         if active is not None and active.kind in ("ws_client", "ws_internal"):
             actor_plan = self.plan.actors.get(active.actor)
             if actor_plan is not None and actor_plan.contains_pc(target):
@@ -1709,23 +3292,62 @@ class AcceptanceContractMonitor:
 
     def _handle_jump(self, ev: Any) -> None:
         target = ev.addr
+        self._check_kbt1_not_executed(target, ev, "jump")
         if ev.irq_depth > 0:
             if (
                 target == LC_CANCEL_ENTRY
                 or self._is_lifecycle_pc(target)
                 or self._is_scratch_pc(target)
+                or self._is_keybus_pc(target)
                 or target in self._slot_by_entry
             ):
+                if self._is_scratch_pc(target):
+                    rule = "scratch.isr_forbidden"
+                elif self._is_keybus_pc(target):
+                    rule = "keybus.isr_forbidden"
+                else:
+                    rule = "lifecycle.isr_forbidden"
                 self._fail(
-                    "lifecycle.isr_forbidden"
-                    if not self._is_scratch_pc(target)
-                    else "scratch.isr_forbidden",
+                    rule,
                     f"ISR (irq_depth={ev.irq_depth}) jumped to foreground-only entry 0x{target:06x}",
                     ev=ev,
                     addr=target,
                     access_kind="jump",
                 )
+
+        # JMP hook entry into key-bus (_kb_key_press, _kb_long_hold, _kb_multi_press, _kb_turn, _kb_repeat)
+        if "key-bus" in self.plan.contracts and self.plan.keybus is not None:
+            kb_binding = self._kb_hooks_by_addr.get(ev.pc)
+            if (
+                kb_binding is not None
+                and not kb_binding.is_jsr
+                and target == kb_binding.entry_pc
+            ):
+                self._enter_kb_dispatch(kb_binding, ev, is_call=False)
+                return
+
         active = self._active_frame()
+
+        # Key-bus internal jumps vs stock fallback / multi_finish jumps
+        if (
+            active is not None
+            and active.kind in ("kb_dispatch", "kb_internal")
+            and self._is_keybus_pc(ev.pc)
+        ):
+            if self._is_keybus_pc(target):
+                return
+            if active.kind == "kb_dispatch":
+                self._finish_kb_dispatch_fallback_jump(active, target, ev)
+                return
+            self._fail(
+                "exec.unexpected_call",
+                f"key-bus ({self._phase_label(active)}) jumped out of bounds to 0x{target:06x}",
+                ev=ev,
+                patch="key-bus",
+                entry=self._phase_label(active),
+                addr=target,
+                access_kind="jump",
+            )
 
         # Permitted tail-call into installed scratch-bus public API
         # (e.g., include/scratch_lease.inc `jmp @confirm:24`, swr-sweep `jmp @inspect:24`).
@@ -1750,11 +3372,32 @@ class AcceptanceContractMonitor:
                 self.stats.scratch_finishes += 1
             elif api_name == "confirm":
                 self.stats.scratch_confirms += 1
+            if (
+                active is not None
+                and active.kind in ("kb_handler", "kb_handler_internal")
+                and active.kb_table == "f_preview"
+            ):
+                self._fail(
+                    "exec.unexpected_call",
+                    f"{active.actor} (kb_f_preview) jumped out of bounds to 0x{target:06x}",
+                    ev=ev,
+                    patch=active.actor,
+                    entry="kb_f_preview",
+                    addr=target,
+                    access_kind="jump",
+                )
             tail_frame = (
                 self._frames.pop()
                 if active is not None
                 and active.kind
-                in ("sub_internal", "ws_internal", "ws_client", "lc_subscriber")
+                in (
+                    "sub_internal",
+                    "ws_internal",
+                    "ws_client",
+                    "lc_subscriber",
+                    "kb_handler",
+                    "kb_handler_internal",
+                )
                 else None
             )
             caller_actor = (
@@ -1794,7 +3437,8 @@ class AcceptanceContractMonitor:
                     sb_arg_er2=ev.er[2],
                     tail_from=(
                         tail_frame
-                        if tail_frame is not None and tail_frame.kind == "lc_subscriber"
+                        if tail_frame is not None
+                        and tail_frame.kind in ("lc_subscriber", "kb_handler")
                         else None
                     ),
                 )
@@ -1871,6 +3515,65 @@ class AcceptanceContractMonitor:
             active.inspected_phase = None
             active.inspected_size = 0
             return
+        if active.kind in ("kb_handler", "kb_handler_internal"):
+            if active.kb_table == "f_preview":
+                self._fail(
+                    "exec.unexpected_call",
+                    f"{active.actor} (kb_f_preview) jumped out of bounds to 0x{target:06x}",
+                    ev=ev,
+                    patch=active.actor,
+                    entry="kb_f_preview",
+                    addr=target,
+                    access_kind="jump",
+                )
+            # Permitted tail-call from a non-preview key handler (e.g. function-pages dismiss_view -> _pr_tool/_scan_tool)
+            self._revoke_all_inspections()
+            prev = self._frames.pop()
+            if ev.irq_depth == 0 and "scratch-bus" in self.plan.contracts:
+                ws_target = self.plan.resolve_actor(target)
+                if (
+                    ws_target is not None
+                    and ws_target.max_scratch_bytes > 0
+                    and not ws_target.contains_pc(ev.pc)
+                ):
+                    self._frames.append(
+                        _CallFrame(
+                            kind="ws_client",
+                            actor=ws_target.name,
+                            entry_pc=target,
+                            caller_pc=ev.pc,
+                            expected_ret_pc=prev.expected_ret_pc,
+                            pre_call_sp=prev.pre_call_sp,
+                            entry_sp=ev.sp,
+                            min_sp=ev.sp,
+                            entry_fg_insn=ev.fg_insn,
+                            entry_total_insn=ev.insn,
+                            irq_depth=ev.irq_depth,
+                            saved_er4_6=prev.saved_er4_6,
+                            tail_from=(prev if prev.kind == "kb_handler" else None),
+                        )
+                    )
+                    return
+            any_target = self.plan.resolve_any_actor(target)
+            ext_actor = any_target.name if any_target is not None else "stock"
+            self._frames.append(
+                _CallFrame(
+                    kind="kb_handler_ext",
+                    actor=ext_actor,
+                    entry_pc=target,
+                    caller_pc=ev.pc,
+                    expected_ret_pc=prev.expected_ret_pc,
+                    pre_call_sp=prev.pre_call_sp,
+                    entry_sp=ev.sp,
+                    min_sp=ev.sp,
+                    entry_fg_insn=ev.fg_insn,
+                    entry_total_insn=ev.insn,
+                    irq_depth=ev.irq_depth,
+                    saved_er4_6=prev.saved_er4_6,
+                    tail_from=(prev if prev.kind == "kb_handler" else None),
+                )
+            )
+            return
         if active.kind in ("ws_client", "ws_internal"):
             self._revoke_all_inspections()
             return
@@ -1900,16 +3603,31 @@ class AcceptanceContractMonitor:
             return
 
         # Ignore returns belonging to inner calls inside an untracked stock/external subtree
-        if top.kind in ("stock_sched", "ws_external", "ext_service"):
+        if top.kind in (
+            "stock_sched",
+            "ws_external",
+            "ext_service",
+            "kb_stock_call",
+            "kb_handler_ext",
+        ):
             if ev.addr != top.expected_ret_pc:
                 return
         elif top.expected_ret_pc == -1:
             actor_at_pc = self.plan.resolve_actor(ev.pc)
-            if (
-                actor_at_pc is None
-                or actor_at_pc.name != top.actor
-                or ev.sp != top.pre_call_sp
-            ):
+            if actor_at_pc is None or actor_at_pc.name != top.actor:
+                return
+            if top.kind == "kb_dispatch":
+                if ev.sp != top.pre_call_sp:
+                    self._fail(
+                        "keybus.abi_regs",
+                        f"key-bus {top.kb_hook} returned with unbalanced SP 0x{ev.sp:06x} != expected 0x{top.pre_call_sp:06x}",
+                        ev=ev,
+                        patch="key-bus",
+                        entry=f"kb_{top.kb_hook}",
+                        expected=f"0x{top.pre_call_sp:06x}",
+                        actual=f"0x{ev.sp:06x}",
+                    )
+            elif ev.sp != top.pre_call_sp:
                 return
         elif ev.addr != top.expected_ret_pc:
             # Enforce strict return matching when returning from a watched frame
@@ -1925,6 +3643,10 @@ class AcceptanceContractMonitor:
                     "lc_cancel",
                     "lc_internal",
                     "sub_internal",
+                    "kb_dispatch",
+                    "kb_internal",
+                    "kb_handler",
+                    "kb_handler_internal",
                 )
             ):
                 self._fail(
@@ -1941,11 +3663,18 @@ class AcceptanceContractMonitor:
 
         frame = self._frames.pop()
         if (
-            frame.kind not in ("ws_external", "ext_service")
+            frame.kind
+            not in ("ws_external", "ext_service", "kb_stock_call", "kb_handler_ext")
             and ev.sp != frame.pre_call_sp
         ):
+            rule = (
+                "keybus.abi_regs"
+                if frame.kind
+                in ("kb_dispatch", "kb_internal", "kb_handler", "kb_handler_internal")
+                else "lifecycle.abi_regs"
+            )
             self._fail(
-                "lifecycle.abi_regs",
+                rule,
                 f"{frame.actor} returned with unbalanced SP 0x{ev.sp:06x} != pre-call SP 0x{frame.pre_call_sp:06x}",
                 ev=ev,
                 patch=frame.actor,
@@ -1956,6 +3685,45 @@ class AcceptanceContractMonitor:
 
         fg_insns = ev.fg_insn - frame.entry_fg_insn
         max_stack = max(0, frame.pre_call_sp - frame.min_sp)
+
+        if frame.kind == "kb_stock_call":
+            disp = self._active_kb_dispatch()
+            if disp is not None and frame.entry_pc == KB_SOFTKEY_FORMAT:
+                disp.post_stock_er = tuple(ev.er[:7])
+            return
+
+        if frame.kind == "kb_internal":
+            return
+
+        if frame.kind == "kb_handler_internal":
+            return
+
+        if frame.kind == "kb_handler_ext":
+            enclosing_kb = self._active_kb_handler()
+            if enclosing_kb is not None:
+                enclosing_kb.ext_fg_insns += fg_insns
+            if frame.tail_from is not None and frame.tail_from.kind == "kb_handler":
+                frame.tail_from.ext_fg_insns += fg_insns
+                self._finish_kb_handler_return(frame.tail_from, ev)
+            return
+
+        if frame.kind == "ws_client":
+            enclosing_kb = self._active_kb_handler()
+            if enclosing_kb is not None:
+                enclosing_kb.ext_fg_insns += fg_insns
+            if frame.tail_from is not None and frame.tail_from.kind == "kb_handler":
+                frame.tail_from.min_sp = min(frame.tail_from.min_sp, frame.min_sp)
+                frame.tail_from.ext_fg_insns += fg_insns
+                self._finish_kb_handler_return(frame.tail_from, ev)
+            return
+
+        if frame.kind == "kb_handler":
+            self._finish_kb_handler_return(frame, ev)
+            return
+
+        if frame.kind == "kb_dispatch":
+            self._finish_kb_dispatch_return(frame, ev)
+            return
 
         if frame.kind == "stock_sched":
             wrap = self._active_wrapper_frame()
@@ -2150,8 +3918,12 @@ class AcceptanceContractMonitor:
                     actual=str(tuple(f"0x{x:08x}" for x in cur_er4_6)),
                 )
             self._update_scratch_after_api(frame, ev)
-            if frame.tail_from is not None and frame.tail_from.kind == "lc_subscriber":
-                self._finish_lc_subscriber_return(frame.tail_from, ev)
+            if frame.tail_from is not None:
+                frame.tail_from.min_sp = min(frame.tail_from.min_sp, frame.min_sp)
+                if frame.tail_from.kind == "lc_subscriber":
+                    self._finish_lc_subscriber_return(frame.tail_from, ev)
+                elif frame.tail_from.kind == "kb_handler":
+                    self._finish_kb_handler_return(frame.tail_from, ev)
             return
 
     def _finish_lc_subscriber_return(self, frame: _CallFrame, ev: Any) -> None:
@@ -2232,7 +4004,14 @@ class AcceptanceContractMonitor:
                 caller_frame.actor
                 if caller_frame is not None
                 and caller_frame.kind
-                in ("lc_subscriber", "sub_internal", "ws_client", "ws_internal")
+                in (
+                    "lc_subscriber",
+                    "sub_internal",
+                    "ws_client",
+                    "ws_internal",
+                    "kb_handler",
+                    "kb_handler_internal",
+                )
                 else (self.plan.resolve_actor_name(frame.caller_pc) or "unknown")
             )
         )
@@ -2389,8 +4168,14 @@ class AcceptanceContractMonitor:
                 if (
                     caller_frame is not None
                     and caller_frame.actor == caller_actor
-                    and caller_frame.kind
-                    in ("lc_subscriber", "sub_internal", "ws_client", "ws_internal")
+                    and (
+                        caller_frame.kind
+                        in ("lc_subscriber", "sub_internal", "ws_client", "ws_internal")
+                        or (
+                            caller_frame.kind in ("kb_handler", "kb_handler_internal")
+                            and caller_frame.kb_table != "f_preview"
+                        )
+                    )
                 ):
                     caller_frame.inspected_token = token
                     caller_frame.inspected_phase = self._sb.phase
@@ -2657,6 +4442,17 @@ class AcceptanceContractMonitor:
             self._lc_pass_pulse_seen = bool(ev.value & 0x01)
             return
 
+        # Record active_key_code when read by key-bus inside a key dispatch hook
+        if (
+            "key-bus" in self.plan.contracts
+            and addr <= KB_ACTIVE_KEY_CODE < end
+            and self._is_keybus_pc(ev.pc)
+        ):
+            disp = self._active_kb_dispatch()
+            if disp is not None:
+                disp.kb_active_key = ev.value & 0xFF
+            return
+
         # Check protected scratch payload reads
         if (
             "scratch-bus" in self.plan.contracts
@@ -2671,15 +4467,41 @@ class AcceptanceContractMonitor:
         end = addr + width
         pc_actor_name = self.plan.resolve_actor_name(ev.pc) or "unknown"
 
-        # 1) Stock main_ram_clear zeroing lifecycle/scratch RAM starts a fresh RAM-clear epoch.
+        # 1) Stock main_ram_clear zeroing lifecycle/scratch/key-bus RAM starts a fresh RAM-clear epoch.
+        if MAIN_RAM_CLEAR_START <= ev.pc < MAIN_RAM_CLEAR_END and ev.value == 0:
+            if addr >= LC_RAM_START and end <= SB_PAYLOAD_END:
+                if addr <= LC_RAM_START < end and self._lc_init_completed_in_epoch:
+                    self._reset_boot_local_state(clear_ram_epoch=True)
+                return
+            if addr >= KB_RAM_START and end <= KB_RAM_END:
+                return
+
+        # 2b) Global destination protection on key-bus RAM (0xFF9016..0xFF9017)
         if (
-            MAIN_RAM_CLEAR_START <= ev.pc < MAIN_RAM_CLEAR_END
-            and ev.value == 0
-            and addr >= LC_RAM_START
-            and end <= SB_PAYLOAD_END
+            "key-bus" in self.plan.contracts
+            and end > KB_RAM_START
+            and addr < KB_RAM_END
         ):
-            if addr <= LC_RAM_START < end and self._lc_init_completed_in_epoch:
-                self._reset_boot_local_state(clear_ram_epoch=True)
+            if not self._is_keybus_pc(ev.pc):
+                self._fail(
+                    "keybus.ram_owner",
+                    f"{pc_actor_name} wrote protected key-bus RAM 0x{addr:06x} (width={width})",
+                    ev=ev,
+                    patch=pc_actor_name,
+                    addr=addr,
+                    width=width,
+                    access_kind="data_write",
+                    expected="key-bus only",
+                    actual=pc_actor_name,
+                )
+            disp = self._active_kb_dispatch()
+            if (
+                disp is not None
+                and disp.kb_hook == "short_release"
+                and addr == KB_RAM_START
+                and (ev.value & 0xFF) == 0
+            ):
+                disp.kb_f_hold_cleared = True
             return
 
         # 2) Global destination protection on lifecycle-bus RAM (0xFF9090..0xFF9092)
@@ -2745,17 +4567,140 @@ class AcceptanceContractMonitor:
             if self._sb_actor is not None:
                 return
 
-        # 5) Scoped origin-write enforcement for opted-in providers and active lifecycle callbacks
+        # 5) Scoped origin-write enforcement for opted-in providers and active lifecycle/key-bus callbacks
         origin_actor = self.plan.resolve_actor(ev.pc)
         if origin_actor is None:
             return
 
-        # Non-provider multi-hook patches (e.g. function-pages _fp_frame, swr-plot _plot_tool)
-        # are only general origin-write checked inside lifecycle callbacks; scratch header &
-        # payload rules are already enforced globally above.
+        # Track key-bus hook state writes (short-release suppression flag & [F] 2s hold timer).
+        if origin_actor.name == "key-bus" and "key-bus" in self.plan.contracts:
+            disp = self._active_kb_dispatch()
+            if disp is not None:
+                if disp.kb_hook == "short_release" and addr <= KB_KEY_EVENT_FLAGS < end:
+                    disp.kb_short_release_suppressed = bool(ev.value & 0x01)
+                elif (
+                    disp.kb_hook == "long_hold"
+                    and addr <= KB_KEY_HOLD_TIMER < end
+                    and (ev.value & 0xFF) == 200
+                ):
+                    disp.kb_f_hold_extended = True
+
+        # Enforce preview payload isolation for external helpers called from f_preview:
+        # callees in another actor NEVER inherit the caller's preview write rights!
         active = self._active_frame()
-        if not origin_actor.is_provider:
+        enclosing_preview = self._enclosing_kb_preview_frame()
+        if (
+            enclosing_preview is not None
+            and active is not None
+            and active.kind == "kb_handler_ext"
+            and origin_actor.name != enclosing_preview.actor
+        ):
+            if ev.sp >= MAIN_STACK_LO and ev.sp <= addr and end <= active.pre_call_sp:
+                return
+            er2 = enclosing_preview.kb_preview_er2
             if (
+                er2 is not None
+                and end > er2
+                and addr < (er2 + KB_PREVIEW_PAYLOAD_WINDOW)
+            ):
+                self._fail(
+                    "keybus.preview_bounds",
+                    f"{origin_actor.name} called from {enclosing_preview.actor} f_preview[{enclosing_preview.slot}] "
+                    f"wrote preview payload er2+{addr - er2}..+{end - er2} (callees do not inherit preview write rights)",
+                    ev=ev,
+                    patch=origin_actor.name,
+                    entry=f"f_preview[{enclosing_preview.slot}]",
+                    addr=addr,
+                    width=width,
+                    access_kind="data_write",
+                    expected="no preview payload writes from external helper",
+                    actual=f"er2 + [{addr - er2},{end - er2})",
+                )
+            if not origin_actor.owns_ram(addr, width):
+                if end > MAIN_IO_START and addr < MAIN_IO_END:
+                    self._fail(
+                        "io.unauthorized",
+                        f"{origin_actor.name} (inside f_preview) wrote unauthorized I/O 0x{addr:06x}",
+                        ev=ev,
+                        patch=origin_actor.name,
+                        entry="kb_f_preview",
+                        addr=addr,
+                        width=width,
+                        access_kind="data_write",
+                    )
+                self._fail(
+                    "mem.undeclared_write",
+                    f"{origin_actor.name} (inside f_preview) wrote undeclared address 0x{addr:06x}",
+                    ev=ev,
+                    patch=origin_actor.name,
+                    entry="kb_f_preview",
+                    addr=addr,
+                    width=width,
+                    access_kind="data_write",
+                )
+            return
+
+        # Non-provider multi-hook patches (e.g. function-pages _fp_frame, swr-plot _plot_tool)
+        # are only general origin-write checked inside lifecycle callbacks or f_preview callbacks;
+        # non-preview key-bus handlers still check stack overruns and unauthorized I/O.
+        in_kb_preview = (
+            active is not None
+            and active.actor == origin_actor.name
+            and active.kind in ("kb_handler", "kb_handler_internal")
+            and active.kb_table == "f_preview"
+        )
+        in_kb_nonpreview = (
+            active is not None
+            and active.actor == origin_actor.name
+            and active.kind in ("kb_handler", "kb_handler_internal")
+            and active.kb_table != "f_preview"
+        )
+        if not origin_actor.is_provider:
+            if in_kb_nonpreview:
+                if (
+                    ev.sp >= MAIN_STACK_LO
+                    and ev.sp <= addr
+                    and end <= active.pre_call_sp
+                ):
+                    stack_used = active.pre_call_sp - ev.sp
+                    if stack_used > self.plan.max_callback_stack_bytes:
+                        self._fail(
+                            "stack.overrun",
+                            f"{origin_actor.name} stack write at 0x{addr:06x} uses {stack_used} B > limit {self.plan.max_callback_stack_bytes} B",
+                            ev=ev,
+                            patch=origin_actor.name,
+                            entry=self._phase_label(active),
+                            addr=addr,
+                            width=width,
+                            access_kind="data_write",
+                            expected=f"<= {self.plan.max_callback_stack_bytes} B",
+                            actual=f"{stack_used} B",
+                        )
+                    return
+                if end > MAIN_IO_START and addr < MAIN_IO_END:
+                    phase_name = self._phase_label(active)
+                    if not self._matches_mem_exception(
+                        actor=origin_actor.name,
+                        phase=phase_name,
+                        kind="data_write",
+                        addr=addr,
+                        width=width,
+                        value=ev.value,
+                    ):
+                        self._fail(
+                            "io.unauthorized",
+                            f"{origin_actor.name} ({phase_name}) wrote unauthorized I/O 0x{addr:06x} (width={width}, val=0x{ev.value:x})",
+                            ev=ev,
+                            patch=origin_actor.name,
+                            entry=phase_name,
+                            addr=addr,
+                            width=width,
+                            access_kind="data_write",
+                            expected="declared RAM or named I/O exception",
+                            actual=f"I/O 0x{addr:06x}",
+                        )
+                return
+            if not in_kb_preview and (
                 active is None
                 or active.actor != origin_actor.name
                 or active.kind not in ("lc_subscriber", "sub_internal")
@@ -2768,7 +4713,7 @@ class AcceptanceContractMonitor:
                 stack_used = active.pre_call_sp - ev.sp
                 limit = (
                     self.plan.max_wrapper_stack_bytes
-                    if active.kind == "lc_wrapper"
+                    if active.kind in ("lc_wrapper", "kb_dispatch", "kb_internal")
                     else self.plan.max_callback_stack_bytes
                 )
                 if stack_used > limit:
@@ -2789,6 +4734,27 @@ class AcceptanceContractMonitor:
         # 5b) Allow writes to actor's own declared RAM allocations
         if origin_actor.owns_ram(addr, width):
             return
+
+        # 5b-ii) Key-bus f_preview ER2-relative operating payload write enforcement
+        if in_kb_preview and active is not None and active.kb_preview_er2 is not None:
+            er2 = active.kb_preview_er2
+            for lo_off, hi_off in KB_PREVIEW_ALLOWED_OFFSETS:
+                if (er2 + lo_off) <= addr and end <= (er2 + hi_off):
+                    return
+            if end > er2 and addr < (er2 + KB_PREVIEW_PAYLOAD_WINDOW):
+                self._fail(
+                    "keybus.preview_bounds",
+                    f"{origin_actor.name} (f_preview[{active.slot}]) wrote out-of-range preview payload "
+                    f"er2+{addr - er2}..+{end - er2} (0x{addr:06x}, width={width}, val=0x{ev.value:x})",
+                    ev=ev,
+                    patch=origin_actor.name,
+                    entry=f"f_preview[{active.slot}]",
+                    addr=addr,
+                    width=width,
+                    access_kind="data_write",
+                    expected="er2 + [36,37), [41,56), or [100,124)",
+                    actual=f"er2 + [{addr - er2},{end - er2})",
+                )
 
         # 5c) Allow explicit named exceptions
         phase_name = self._phase_label(active)
@@ -2866,6 +4832,14 @@ class AcceptanceContractMonitor:
                 "lifecycle-bus contract asserted, but INIT was never dispatched",
                 patch="lifecycle-bus",
                 expected=">= 1 INIT dispatch",
+                actual="0",
+            )
+        if self.plan.require_keybus_hit and self.stats.keybus_dispatches == 0:
+            self._fail(
+                "contract.missing_hit",
+                "key-bus contract asserted, but no key-bus hook ever executed",
+                patch="key-bus",
+                expected=">= 1 key-bus dispatch",
                 actual="0",
             )
         return self.stats

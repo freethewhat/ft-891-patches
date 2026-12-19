@@ -204,7 +204,7 @@ jobs:
             --study-dir "$RUNNER_TEMP/ft-891-firmware-study" \
             --flash-dir "$RUNNER_TEMP/891flash"
 
-      - name: Run dual-MCU contract assertions (lifecycle-bus, scratch-bus)
+      - name: Run dual-MCU contract assertions (lifecycle-bus, scratch-bus, key-bus)
         if: matrix.shard == '1/4'
         env:
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
@@ -220,7 +220,7 @@ jobs:
             --zip "$RUNNER_TEMP/ft891-stock.zip" \
             --study-dir "$RUNNER_TEMP/ft-891-firmware-study" \
             --flash-dir "$RUNNER_TEMP/891flash" \
-            --assert-contracts lifecycle-bus scratch-bus
+            --assert-contracts lifecycle-bus scratch-bus key-bus
 
       - name: Clean up stock firmware archive
         if: always()

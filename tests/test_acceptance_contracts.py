@@ -1,4 +1,4 @@
-"""Offline unit tests for dual-MCU lifecycle-bus and scratch-bus acceptance contracts.
+"""Offline unit tests for dual-MCU lifecycle-bus, scratch-bus, and key-bus acceptance contracts.
 
 Exercises every contract rule in `tools/acceptance_contracts.py` with both a
 passing case and a counterexample that fails for the intended rule, plus
@@ -13,6 +13,17 @@ from dataclasses import dataclass
 from tools.acceptance_contracts import (
     FP_KEY_FLAGS_ADDR,
     FP_POPUP_FLAGS_ADDR,
+    KB_APO_TIMER_RESET,
+    KB_HOOK_SPECS,
+    KB_KBT1_MAGIC,
+    KB_KBT1_START,
+    KB_KEY_EVENT_FLAGS,
+    KB_KEY_HOLD_TIMER,
+    KB_MULTI_CONTINUE,
+    KB_MULTI_FINISH,
+    KB_MULTI_STEPS,
+    KB_RAM_START,
+    KB_SOFTKEY_FORMAT,
     LC_RAM_START,
     MAIN_RAM_CLEAR_START,
     OBSERVER_ABI_VERSION,
@@ -2135,11 +2146,14 @@ class AcceptanceContractsTests(unittest.TestCase):
 
     def test_cli_contract_parsing_and_observer_fail_closed(self) -> None:
         self.assertEqual(parse_assert_contracts(None), ())
-        self.assertEqual(parse_assert_contracts([]), ("lifecycle-bus", "scratch-bus"))
+        self.assertEqual(
+            parse_assert_contracts([]), ("lifecycle-bus", "scratch-bus", "key-bus")
+        )
         self.assertEqual(
             parse_assert_contracts(["lifecycle-bus,scratch-bus"]),
             ("lifecycle-bus", "scratch-bus"),
         )
+        self.assertEqual(parse_assert_contracts(["key-bus"]), ("key-bus",))
         with self.assertRaises(ValueError):
             parse_assert_contracts(["nonexistent-bus"])
 
@@ -2345,6 +2359,2134 @@ class AcceptanceContractsTests(unittest.TestCase):
                 value=1,
             )
         )
+
+    # ------------------------------------------------------------------
+    # Key-bus 1.0/1.1 acceptance contracts (passing + counterexamples)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _build_keybus_composed_image(
+        *,
+        include_kbt1: bool = True,
+        include_v11_hooks: bool = True,
+        include_modal_slot0: bool = False,
+        version_override: str | None = None,
+    ) -> tuple[ComposedContractPlan, dict[str, int]]:
+        """Build a realistic composed MAIN image with key-bus + function-pages + shift-multi + profiles."""
+        main_img = bytearray(b"\xff" * 393216)
+        panel_img = bytes(b"\xff" * 393216)
+
+        kb_base = 0x041900
+        kb_code = b"\x54\x70" * 512  # 0x41900..0x41D00
+        main_img[kb_base : kb_base + len(kb_code)] = kb_code
+        if include_kbt1:
+            main_img[KB_KBT1_START : KB_KBT1_START + 4] = KB_KBT1_MAGIC
+
+        entries = {
+            "turn": kb_base + 0x00,
+            "repeat": kb_base + 0x20,
+            "final": kb_base + 0x40,
+            "press": kb_base + 0x60,
+            "short_release": kb_base + 0x80,
+            "long_hold": kb_base + 0xA0,
+            "multi_press": kb_base + 0xC0,
+            "f_preview": kb_base + 0xE0,
+            "kb_modal_helper": kb_base + 0x100,
+            "kb_slot_helper": kb_base + 0x120,
+            "fp_key": 0x049100,
+            "fp_turn": 0x049180,
+            "sm_press": 0x041240,
+            "sm_short_rel": 0x041280,
+            "sm_long_hold": 0x041280,
+            "sm_f_chord": 0x0412C0,
+            "sm_f_preview": 0x041300,
+            "sm_ensure_loaded": 0x041340,
+            "pr_tool": 0x041E00,
+            "old_modal0": 0x045000,
+        }
+
+        kb_regions = [Region(kb_base, kb_code, erased=True)]
+        if include_kbt1:
+            kb_regions.append(Region(KB_KBT1_START, KB_KBT1_MAGIC, erased=True))
+        for hook_name, (hook_addr, is_jsr, _, _, v11_only) in KB_HOOK_SPECS.items():
+            if v11_only and not include_v11_hooks:
+                continue
+            op = 0x5E if is_jsr else 0x5A
+            hook_bytes = bytes([op]) + entries[hook_name].to_bytes(3, "big")
+            main_img[hook_addr : hook_addr + 4] = hook_bytes
+            kb_regions.append(Region(hook_addr, hook_bytes))
+
+        fp_code = b"\x54\x70" * 256  # 0x49020..0x49220
+        main_img[0x049020 : 0x049020 + len(fp_code)] = fp_code
+        main_img[0x0402B0:0x0402B4] = entries["fp_key"].to_bytes(4, "big")
+        main_img[0x0402C0:0x0402C4] = entries["fp_turn"].to_bytes(4, "big")
+
+        sm_code = b"\x54\x70" * 256  # 0x41200..0x41400
+        main_img[0x041200 : 0x041200 + len(sm_code)] = sm_code
+        main_img[0x040004:0x040008] = entries["sm_press"].to_bytes(4, "big")
+        main_img[0x040084:0x040088] = entries["sm_short_rel"].to_bytes(4, "big")
+        main_img[0x040104:0x040108] = entries["sm_long_hold"].to_bytes(4, "big")
+        main_img[0x040200:0x040204] = entries["sm_f_chord"].to_bytes(4, "big")
+        main_img[0x040288:0x04028C] = entries["sm_f_preview"].to_bytes(4, "big")
+
+        pr_code = b"\x54\x70" * 128  # 0x41E00..0x41F00
+        main_img[0x041E00 : 0x041E00 + len(pr_code)] = pr_code
+
+        overlays: list[ContractOverlaySpec] = []
+        if include_modal_slot0:
+            main_img[0x0402A0:0x0402A4] = entries["old_modal0"].to_bytes(4, "big")
+            overlays.append(
+                ContractOverlaySpec(
+                    name="legacy-modal",
+                    code_ranges=((0x045000, 0x045100),),
+                )
+            )
+
+        compiled = {
+            "key-bus": {"main": kb_regions},
+            "function-pages": {"main": [Region(0x049020, fp_code, erased=True)]},
+            "shift-multi": {"main": [Region(0x041200, sm_code, erased=True)]},
+            "profiles": {"main": [Region(0x041E00, pr_code, erased=True)]},
+        }
+        plan = build_composed_contract_plan(
+            scenario="keybus_unit",
+            selected_contracts=("key-bus",),
+            patches=("key-bus", "function-pages", "shift-multi", "profiles"),
+            main_image=bytes(main_img),
+            panel_image=panel_img,
+            compiled_by_patch=compiled,
+            overlays=tuple(overlays),
+            keybus_version_override=version_override,
+        )
+        assert plan is not None
+        return plan, entries
+
+    def test_keybus_version_and_linked_slot_derivation(self) -> None:
+        # v1.1 derives all 8 hooks, 8 tables, KBT1 stripped from executable code, profiles in auxiliary_actors
+        plan, entries = self._build_keybus_composed_image()
+        assert plan.keybus is not None
+        self.assertTrue(plan.keybus.is_v11)
+        self.assertTrue(plan.keybus.has_kbt1)
+        self.assertEqual(len(plan.keybus.hooks), 8)
+        self.assertEqual(
+            plan.keybus.tables["modal_key"][4], (entries["fp_key"], "function-pages")
+        )
+        self.assertEqual(
+            plan.keybus.tables["turn"][0], (entries["fp_turn"], "function-pages")
+        )
+        self.assertEqual(
+            plan.keybus.tables["f_preview"][2], (entries["sm_f_preview"], "shift-multi")
+        )
+        self.assertFalse(plan.actors["key-bus"].contains_pc(KB_KBT1_START))
+        self.assertIn("profiles", plan.auxiliary_actors)
+
+        # v1.0 derives only the 5 base hooks & 7 base tables (no turn/repeat/final, no KBT1 required)
+        plan_v10, _ = self._build_keybus_composed_image(
+            include_kbt1=False,
+            include_v11_hooks=False,
+            version_override="1.0.0",
+        )
+        assert plan_v10.keybus is not None
+        self.assertFalse(plan_v10.keybus.is_v11)
+        self.assertEqual(
+            set(plan_v10.keybus.hooks.keys()),
+            {"press", "short_release", "long_hold", "multi_press", "f_preview"},
+        )
+        self.assertNotIn("turn", plan_v10.keybus.tables)
+
+        # Counterexample: v1.1 missing KBT1 marker MUST fail image.stale_or_mismatch
+        with self.assertRaises(ContractFailure) as ctx:
+            self._build_keybus_composed_image(include_kbt1=False)
+        self.assertEqual(ctx.exception.rule, "image.stale_or_mismatch")
+
+        # Counterexample: slot pointing into KBT1 (0x041DFC) MUST fail keybus.kbt1_is_data
+        main_img = bytearray(b"\xff" * 393216)
+        kb_code = b"\x54\x70" * 512
+        main_img[0x041900 : 0x041900 + len(kb_code)] = kb_code
+        main_img[KB_KBT1_START : KB_KBT1_START + 4] = KB_KBT1_MAGIC
+        kb_regions = [
+            Region(0x041900, kb_code, erased=True),
+            Region(KB_KBT1_START, KB_KBT1_MAGIC, erased=True),
+        ]
+        for idx, (hook_addr, is_jsr, _, _, _) in enumerate(KB_HOOK_SPECS.values()):
+            op = 0x5E if is_jsr else 0x5A
+            hb = bytes([op]) + (0x041900 + idx * 0x20).to_bytes(3, "big")
+            main_img[hook_addr : hook_addr + 4] = hb
+            kb_regions.append(Region(hook_addr, hb))
+        main_img[0x0402A0:0x0402A4] = KB_KBT1_START.to_bytes(4, "big")
+        with self.assertRaises(ContractFailure) as ctx:
+            build_composed_contract_plan(
+                scenario="kbt1_slot_ptr",
+                selected_contracts=("key-bus",),
+                patches=("key-bus",),
+                main_image=bytes(main_img),
+                panel_image=b"\xff" * 393216,
+                compiled_by_patch={"key-bus": {"main": kb_regions}},
+            )
+        self.assertEqual(ctx.exception.rule, "keybus.kbt1_is_data")
+
+        # Counterexample: unattributed slot pointer MUST fail exec.unknown_actor
+        main_img[0x0402A0:0x0402A4] = (0x047700).to_bytes(4, "big")
+        with self.assertRaises(ContractFailure) as ctx:
+            build_composed_contract_plan(
+                scenario="unknown_kb_slot",
+                selected_contracts=("key-bus",),
+                patches=("key-bus",),
+                main_image=bytes(main_img),
+                panel_image=b"\xff" * 393216,
+                compiled_by_patch={"key-bus": {"main": kb_regions}},
+            )
+        self.assertEqual(ctx.exception.rule, "exec.unknown_actor")
+
+        # Counterexample: empty run with key-bus selected MUST fail contract.missing_hit
+        mon_empty = AcceptanceContractMonitor(plan)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_empty.finalize()
+        self.assertEqual(ctx.exception.rule, "contract.missing_hit")
+
+    def test_keybus_modal_priority_fallback_suppression_and_ram_owner(self) -> None:
+        plan, e = self._build_keybus_composed_image()
+        er_save = (0x10, 0x20, 0x30, 0x40, 0x44, 0x55, 0x66)
+
+        # Passing: modal->perkey->stock fallback; modal consume stops scan;
+        # short_release consume sets suppress flag; [F] peek-and-cancel; [F] 2s hold extension;
+        # cold-boot main_ram_clear zeroing 0xFF9016.
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        # Cold-boot zero clear of kb_f_hold_flags (0xFF9016)
+        b.emit(
+            "data_write",
+            pc=MAIN_RAM_CLEAR_START + 8,
+            addr=KB_RAM_START,
+            value=0,
+            width=1,
+            sp=INIT_SP,
+        )
+        # 1) press(key=1): modal[4] returns 0 -> press[1] returns 0 -> stock 0x00D23C
+        b.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        b.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["kb_modal_helper"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0001, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "call",
+            pc=e["kb_modal_helper"] + 8,
+            addr=e["fp_key"],
+            value=e["kb_modal_helper"] + 12,
+            sp=INIT_SP - 28,
+            er=(0x0001, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["kb_modal_helper"] + 12,
+            sp=INIT_SP - 24,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["kb_modal_helper"] + 16,
+            addr=e["press"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "call",
+            pc=e["press"] + 16,
+            addr=e["sm_press"],
+            value=e["press"] + 20,
+            sp=INIT_SP - 24,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["sm_press"] + 16,
+            addr=e["press"] + 20,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit("jump", pc=e["press"] + 24, addr=0x00D23C, sp=INIT_SP - 4, er=er_save)
+
+        # 2) press(key=1): modal[4] returns 1 -> consumes, skips press[1] and stock!
+        b.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        b.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["fp_key"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0001, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["press"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit("return", pc=e["press"] + 28, addr=0x00CE90, sp=INIT_SP, er=er_save)
+
+        # 3) short_release(key=1): modal[4]=0 -> short_release[1]=1 -> sets key_event_flags bit 0 -> rts
+        b.emit(
+            "call",
+            pc=0x00CFA2,
+            addr=e["short_release"],
+            value=0x00CFA6,
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        b.emit(
+            "call",
+            pc=e["short_release"] + 8,
+            addr=e["fp_key"],
+            value=e["short_release"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0101, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["short_release"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "call",
+            pc=e["short_release"] + 16,
+            addr=e["sm_short_rel"],
+            value=e["short_release"] + 20,
+            sp=INIT_SP - 24,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        # shift-multi _sm_menu_exit calls stock key_press_dispatch (0x00D23C), which saves stock Menu to FRAM
+        b.emit(
+            "call",
+            pc=e["sm_short_rel"] + 8,
+            addr=0x00D23C,
+            value=e["sm_short_rel"] + 12,
+            sp=INIT_SP - 28,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "fram_wren",
+            board="fram",
+            pc=0x003946,
+            addr=0x0000,
+            value=0x0E,
+            initiator_pc=0x003946,
+        )
+        b.emit(
+            "fram_write",
+            board="fram",
+            pc=0x003960,
+            addr=0x0120,
+            value=0x01,
+            initiator_pc=0x003960,
+        )
+        b.emit(
+            "return",
+            pc=0x00D280,
+            addr=e["sm_short_rel"] + 12,
+            sp=INIT_SP - 24,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["sm_short_rel"] + 16,
+            addr=e["short_release"] + 20,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "data_write",
+            pc=e["short_release"] + 22,
+            addr=KB_KEY_EVENT_FLAGS,
+            value=0x01,
+            width=1,
+            sp=INIT_SP - 20,
+        )
+        b.emit(
+            "return",
+            pc=e["short_release"] + 28,
+            addr=0x00CFA6,
+            sp=INIT_SP,
+            er=er_save,
+        )
+
+        # 4) Built-in [F] peek-and-cancel on short_release
+        b.emit(
+            "call",
+            pc=0x00CFA2,
+            addr=e["short_release"],
+            value=0x00CFA6,
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        b.emit(
+            "call",
+            pc=e["short_release"] + 8,
+            addr=e["fp_key"],
+            value=e["short_release"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0101, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["short_release"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "data_write",
+            pc=e["short_release"] + 18,
+            addr=KB_RAM_START,
+            value=0,
+            width=1,
+            sp=INIT_SP - 20,
+        )
+        b.emit(
+            "data_write",
+            pc=e["short_release"] + 22,
+            addr=KB_KEY_EVENT_FLAGS,
+            value=0x01,
+            width=1,
+            sp=INIT_SP - 20,
+        )
+        b.emit(
+            "return",
+            pc=e["short_release"] + 28,
+            addr=0x00CFA6,
+            sp=INIT_SP,
+            er=er_save,
+        )
+
+        # 5) Built-in [F] 2-second hold extension on long_hold
+        b.emit("jump", pc=0x00CF72, addr=e["long_hold"], sp=INIT_SP - 4, er=er_save)
+        b.emit(
+            "call",
+            pc=e["long_hold"] + 8,
+            addr=e["fp_key"],
+            value=e["long_hold"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0201, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["long_hold"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "data_write",
+            pc=e["long_hold"] + 16,
+            addr=KB_RAM_START,
+            value=1,
+            width=1,
+            sp=INIT_SP - 20,
+        )
+        b.emit(
+            "data_write",
+            pc=e["long_hold"] + 20,
+            addr=KB_KEY_HOLD_TIMER,
+            value=200,
+            width=1,
+            sp=INIT_SP - 20,
+        )
+        b.emit("return", pc=e["long_hold"] + 28, addr=0x00CE90, sp=INIT_SP, er=er_save)
+
+        mon.feed_all(b.events)
+        stats = mon.finalize()
+        self.assertEqual(stats.keybus_dispatches, 5)
+        self.assertEqual(stats.keybus_short_release_suppressed, 2)
+
+        # Counterexample A: skipping modal_key[4] and calling press[1] directly -> keybus.modal_priority
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["press"] + 16,
+            addr=e["sm_press"],
+            value=e["press"] + 20,
+            sp=INIT_SP - 24,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.modal_priority")
+
+        # Counterexample B: continuing to press[1] after modal_key[4] consumed -> keybus.modal_priority
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["fp_key"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0001, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["press"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=e["press"] + 16,
+            addr=e["sm_press"],
+            value=e["press"] + 20,
+            sp=INIT_SP - 24,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.modal_priority")
+
+        # Counterexample C: falling through to stock after handler consumed -> keybus.consumption_fallback
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["fp_key"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0001, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["press"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit("jump", pc=e["press"] + 24, addr=0x00D23C, sp=INIT_SP - 4, er=er_save)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.consumption_fallback")
+
+        # Counterexample D: consumed short_release without setting key_event_flags bit 0 -> keybus.short_release_suppression
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit(
+            "call",
+            pc=0x00CFA2,
+            addr=e["short_release"],
+            value=0x00CFA6,
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        bb.emit(
+            "call",
+            pc=e["short_release"] + 8,
+            addr=e["fp_key"],
+            value=e["short_release"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0101, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["short_release"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["short_release"] + 28,
+            addr=0x00CFA6,
+            sp=INIT_SP,
+            er=er_save,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.short_release_suppression")
+
+        # Counterexample E: foreign write to key-bus RAM (0xFF9016) -> keybus.ram_owner
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit(
+            "data_write",
+            pc=e["sm_press"] + 4,
+            addr=KB_RAM_START,
+            value=1,
+            width=1,
+            sp=INIT_SP - 24,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.ram_owner")
+
+        # Counterexample F: handler clobbering ER4 -> keybus.abi_regs
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["fp_key"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0001, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["press"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x99, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.abi_regs")
+
+        # Counterexample G: skipping populated per-key press[1] after modal_key[4]=0 -> keybus.slot_order
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["fp_key"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0001, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["press"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit("jump", pc=e["press"] + 24, addr=0x00D23C, sp=INIT_SP - 4, er=er_save)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.slot_order")
+
+        # Counterexample H: consumed short_release sets key_event_flags bit 0 then clears it -> keybus.short_release_suppression
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit(
+            "call",
+            pc=0x00CFA2,
+            addr=e["short_release"],
+            value=0x00CFA6,
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        bb.emit(
+            "call",
+            pc=e["short_release"] + 8,
+            addr=e["fp_key"],
+            value=e["short_release"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0101, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["short_release"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "data_write",
+            pc=e["short_release"] + 22,
+            addr=KB_KEY_EVENT_FLAGS,
+            value=0x01,
+            width=1,
+            sp=INIT_SP - 20,
+        )
+        bb.emit(
+            "data_write",
+            pc=e["short_release"] + 24,
+            addr=KB_KEY_EVENT_FLAGS,
+            value=0x00,
+            width=1,
+            sp=INIT_SP - 20,
+        )
+        bb.emit(
+            "return",
+            pc=e["short_release"] + 28,
+            addr=0x00CFA6,
+            sp=INIT_SP,
+            er=er_save,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.short_release_suppression")
+
+        # Counterexample I: active_key_code=2 routed to unrelated press[1] after modal_key[4]=0 -> keybus.phase_mismatch
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["fp_key"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0002, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["press"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=e["press"] + 16,
+            addr=e["sm_press"],
+            value=e["press"] + 20,
+            sp=INIT_SP - 24,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.phase_mismatch")
+
+        # Counterexample J: invoking press[1] a second time after it already consumed -> keybus.consumption_fallback
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["fp_key"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0001, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["press"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=e["press"] + 16,
+            addr=e["sm_press"],
+            value=e["press"] + 20,
+            sp=INIT_SP - 24,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["sm_press"] + 16,
+            addr=e["press"] + 20,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=e["press"] + 22,
+            addr=e["sm_press"],
+            value=e["press"] + 26,
+            sp=INIT_SP - 24,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.consumption_fallback")
+
+        # Counterexample K: non-[F] key (active_key_code=2) trying to use built-in [F] 2s hold extension -> keybus.consumption_fallback
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF72, addr=e["long_hold"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["long_hold"] + 8,
+            addr=e["fp_key"],
+            value=e["long_hold"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0202, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["long_hold"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "data_write",
+            pc=e["long_hold"] + 20,
+            addr=KB_KEY_HOLD_TIMER,
+            value=200,
+            width=1,
+            sp=INIT_SP - 20,
+        )
+        bb.emit("return", pc=e["long_hold"] + 28, addr=0x00CE90, sp=INIT_SP, er=er_save)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.consumption_fallback")
+
+        # Passing F-chord: active_key_code=1 ([F]), modal_key[4]=0 -> f_chord[0] with r0l=0 consumes
+        mon_fc = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF8C, addr=e["multi_press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["multi_press"] + 8,
+            addr=e["fp_key"],
+            value=e["multi_press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0301, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["multi_press"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=e["multi_press"] + 16,
+            addr=e["sm_f_chord"],
+            value=e["multi_press"] + 20,
+            sp=INIT_SP - 24,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["sm_f_chord"] + 16,
+            addr=e["multi_press"] + 20,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return", pc=e["multi_press"] + 28, addr=0x00CE90, sp=INIT_SP, er=er_save
+        )
+        mon_fc.feed_all(bb.events)
+        fc_stats = mon_fc.finalize()
+        self.assertEqual(fc_stats.keybus_f_chord_calls, 1)
+
+        # Counterexample L: non-[F] key (active_key_code=2) routing to f_chord[0] -> keybus.phase_mismatch
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF8C, addr=e["multi_press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["multi_press"] + 8,
+            addr=e["fp_key"],
+            value=e["multi_press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0302, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["multi_press"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=e["multi_press"] + 16,
+            addr=e["sm_f_chord"],
+            value=e["multi_press"] + 20,
+            sp=INIT_SP - 24,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.phase_mismatch")
+
+        # Counterexample M: active_key_code=1 ([F]) but f_chord[0] called with wrong second key r0l=2 -> exec.unexpected_call
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF8C, addr=e["multi_press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["multi_press"] + 8,
+            addr=e["fp_key"],
+            value=e["multi_press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0301, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["multi_press"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=e["multi_press"] + 16,
+            addr=e["sm_f_chord"],
+            value=e["multi_press"] + 20,
+            sp=INIT_SP - 24,
+            er=(2, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "exec.unexpected_call")
+
+    def test_keybus_v11_extended_phases_turn_apo_and_kbt1_data(self) -> None:
+        plan, e = self._build_keybus_composed_image(include_modal_slot0=True)
+        er_save = (0x10, 0x20, 0x30, 0x40, 0x44, 0x55, 0x66)
+
+        # Passing: repeat (phase 4) and final (phase 5) ONLY call modal_key[4] (skip slot 0!);
+        # unconsumed turn falls through to multi_continue; consumed turn calls apo_timer_reset then multi_finish.
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        # 1) repeat (phase 4): calls modal_key[4] ONLY -> returns 0 -> stock 0x00D3E0
+        b.emit("jump", pc=0x00CF76, addr=e["repeat"], sp=INIT_SP - 4, er=er_save)
+        b.emit(
+            "call",
+            pc=e["repeat"] + 8,
+            addr=e["fp_key"],
+            value=e["repeat"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0401, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["repeat"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit("jump", pc=e["repeat"] + 24, addr=0x00D3E0, sp=INIT_SP - 4, er=er_save)
+
+        # 2) final (phase 5): calls modal_key[4] ONLY -> returns 1 -> rts to 0x00CFD2
+        b.emit(
+            "call",
+            pc=0x00CFCE,
+            addr=e["final"],
+            value=0x00CFD2,
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        b.emit(
+            "call",
+            pc=e["final"] + 8,
+            addr=e["fp_key"],
+            value=e["final"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0501, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["final"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit("return", pc=e["final"] + 24, addr=0x00CFD2, sp=INIT_SP, er=er_save)
+
+        # 3) turn unconsumed -> writes multi_steps -> calls turn[0] (returns 0) -> jmp multi_continue
+        b.emit("jump", pc=0x00B932, addr=e["turn"], sp=INIT_SP - 4, er=er_save)
+        b.emit(
+            "data_write",
+            pc=e["turn"] + 2,
+            addr=KB_MULTI_STEPS,
+            value=4,
+            width=1,
+            sp=INIT_SP - 4,
+        )
+        b.emit(
+            "call",
+            pc=e["turn"] + 8,
+            addr=e["fp_turn"],
+            value=e["turn"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0004, 0, 0, 0x0402C4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["fp_turn"] + 16,
+            addr=e["turn"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "jump",
+            pc=e["turn"] + 24,
+            addr=KB_MULTI_CONTINUE,
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+
+        # 4) turn consumed -> calls turn[0] (returns 1) -> calls apo_timer_reset -> jmp multi_finish
+        b.emit("jump", pc=0x00B932, addr=e["turn"], sp=INIT_SP - 4, er=er_save)
+        b.emit(
+            "data_write",
+            pc=e["turn"] + 2,
+            addr=KB_MULTI_STEPS,
+            value=4,
+            width=1,
+            sp=INIT_SP - 4,
+        )
+        b.emit(
+            "call",
+            pc=e["turn"] + 8,
+            addr=e["fp_turn"],
+            value=e["turn"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0404, 0, 0, 0x0402C4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["fp_turn"] + 16,
+            addr=e["turn"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "call",
+            pc=e["turn"] + 20,
+            addr=KB_APO_TIMER_RESET,
+            value=e["turn"] + 24,
+            sp=INIT_SP - 8,
+            er=er_save,
+        )
+        b.emit(
+            "return",
+            pc=KB_APO_TIMER_RESET + 16,
+            addr=e["turn"] + 24,
+            sp=INIT_SP - 4,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "jump",
+            pc=e["turn"] + 28,
+            addr=KB_MULTI_FINISH,
+            sp=INIT_SP - 4,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+
+        mon.feed_all(b.events)
+        stats = mon.finalize()
+        self.assertEqual(stats.keybus_consumed_turns_apo, 1)
+
+        # Counterexample A: repeat (phase 4) delivered to modal_key[0] (< 4) -> keybus.extended_phase_slot
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF76, addr=e["repeat"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["repeat"] + 8,
+            addr=e["old_modal0"],
+            value=e["repeat"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0401, 0, 0, 0x0402A4, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.extended_phase_slot")
+
+        # Counterexample B: final (phase 5) delivered to modal_key[0] (< 4) -> keybus.extended_phase_slot
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit(
+            "call",
+            pc=0x00CFCE,
+            addr=e["final"],
+            value=0x00CFD2,
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        bb.emit(
+            "call",
+            pc=e["final"] + 8,
+            addr=e["old_modal0"],
+            value=e["final"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0501, 0, 0, 0x0402A4, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.extended_phase_slot")
+
+        # Counterexample C: consumed turn jumping to multi_finish WITHOUT apo_timer_reset -> keybus.turn_apo_required
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00B932, addr=e["turn"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["turn"] + 8,
+            addr=e["fp_turn"],
+            value=e["turn"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0004, 0, 0, 0x0402C4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["fp_turn"] + 16,
+            addr=e["turn"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "jump",
+            pc=e["turn"] + 28,
+            addr=KB_MULTI_FINISH,
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.turn_apo_required")
+
+        # Counterexample D: executing KBT1 as code (call/jump to 0x041DFC) -> keybus.kbt1_is_data
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit(
+            "call",
+            pc=e["fp_key"] + 4,
+            addr=KB_KBT1_START,
+            value=e["fp_key"] + 8,
+            sp=INIT_SP - 24,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.kbt1_is_data")
+
+        # Counterexample E: ISR calling key-bus entry -> keybus.isr_forbidden
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit(
+            "jump",
+            pc=0x00CF28,
+            addr=e["press"],
+            sp=INIT_SP - 4,
+            irq_depth=1,
+            er=er_save,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.isr_forbidden")
+
+        # Counterexample F: press skipping populated modal_key[0] and jumping straight to modal_key[4] -> keybus.slot_order
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["fp_key"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0001, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.slot_order")
+
+    def test_keybus_preview_er2_bounds_and_restored_write_counterexample(self) -> None:
+        plan, e = self._build_keybus_composed_image()
+        er2_payload = 0xFF2494
+        post_fmt_er = (0, 0, er2_payload + 124, 0, 0x44, 0x55, 0x66)
+
+        # Passing: stock formatter first, then f_preview[2] writes allowed ER2 offsets
+        # (+36, +41..55, +100..123), own RAM, and reads own declared FRAM (0x5804).
+        # Also verifies function-pages -> profiles auxiliary FRAM read (0x5810) passes.
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.emit(
+            "call",
+            pc=0x022F62,
+            addr=e["f_preview"],
+            value=0x022F66,
+            sp=INIT_SP - 4,
+        )
+        b.emit(
+            "call",
+            pc=e["f_preview"] + 4,
+            addr=KB_SOFTKEY_FORMAT,
+            value=e["f_preview"] + 8,
+            sp=INIT_SP - 8,
+        )
+        b.emit(
+            "return",
+            pc=KB_SOFTKEY_FORMAT + 16,
+            addr=e["f_preview"] + 8,
+            sp=INIT_SP - 4,
+            er=post_fmt_er,
+        )
+        b.emit(
+            "call",
+            pc=e["f_preview"] + 16,
+            addr=e["sm_f_preview"],
+            value=e["f_preview"] + 20,
+            sp=INIT_SP - 24,
+            er=(0, 0, er2_payload, 0x04028C, 0x44, 0x55, 0x66),
+        )
+        # Internal ensure_loaded -> stock fram_read_block on shift-multi's declared FRAM 0x5804
+        b.emit(
+            "call",
+            pc=e["sm_f_preview"] + 4,
+            addr=e["sm_ensure_loaded"],
+            value=e["sm_f_preview"] + 8,
+            sp=INIT_SP - 28,
+            er=(0, 0, er2_payload, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "call",
+            pc=e["sm_ensure_loaded"] + 4,
+            addr=0x00379C,
+            value=e["sm_ensure_loaded"] + 8,
+            sp=INIT_SP - 32,
+        )
+        b.emit(
+            "fram_read",
+            board="fram",
+            pc=0x0037B0,
+            addr=0x5804,
+            value=0x53,
+            initiator_pc=0x0037B0,
+        )
+        b.emit(
+            "return",
+            pc=0x0037C0,
+            addr=e["sm_ensure_loaded"] + 8,
+            sp=INIT_SP - 28,
+        )
+        # Write shift-multi own declared RAM (0xFF9006)
+        b.emit(
+            "data_write",
+            pc=e["sm_ensure_loaded"] + 12,
+            addr=0xFF9006,
+            value=0x1D1E,
+            width=2,
+            sp=INIT_SP - 28,
+        )
+        b.emit(
+            "return",
+            pc=e["sm_ensure_loaded"] + 16,
+            addr=e["sm_f_preview"] + 8,
+            sp=INIT_SP - 24,
+        )
+        # Allowed ER2-relative preview writes: +36, +41, +55, +100, +123
+        for off in (36, 41, 55, 100, 123):
+            b.emit(
+                "data_write",
+                pc=e["sm_f_preview"] + 16,
+                addr=er2_payload + off,
+                value=0x20,
+                width=1,
+                sp=INIT_SP - 24,
+            )
+        b.emit(
+            "return",
+            pc=e["sm_f_preview"] + 28,
+            addr=e["f_preview"] + 20,
+            sp=INIT_SP - 20,
+            er=(0, 0, er2_payload, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=e["f_preview"] + 32,
+            addr=0x022F66,
+            sp=INIT_SP,
+            er=post_fmt_er,
+        )
+
+        # Also verify function-pages calling profiles (_pr_tool) reading profiles FRAM 0x5810 passes!
+        er_save = (0x10, 0x20, 0x30, 0x40, 0x44, 0x55, 0x66)
+        b.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        b.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["fp_key"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0000, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "call",
+            pc=e["fp_key"] + 8,
+            addr=e["pr_tool"],
+            value=e["fp_key"] + 12,
+            sp=INIT_SP - 28,
+        )
+        b.emit(
+            "fram_read",
+            board="fram",
+            pc=0x0037B0,
+            addr=0x5810,
+            value=0x50,
+            initiator_pc=0x0037B0,
+        )
+        b.emit(
+            "return",
+            pc=e["pr_tool"] + 16,
+            addr=e["fp_key"] + 12,
+            sp=INIT_SP - 24,
+        )
+        b.emit(
+            "return",
+            pc=e["fp_key"] + 16,
+            addr=e["press"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit("return", pc=e["press"] + 28, addr=0x00CE90, sp=INIT_SP, er=er_save)
+        mon.feed_all(b.events)
+        stats = mon.finalize()
+        self.assertEqual(stats.keybus_preview_calls, 1)
+
+        # Counterexample A: RESTORED out-of-range write at ER2 + 56 (1 byte past sub_text_line)
+        # followed immediately by restoring 0x00 before rts -> MUST fail keybus.preview_bounds!
+        for bad_off in (35, 37, 40, 56, 99, 124):
+            mon_bad = AcceptanceContractMonitor(plan)
+            bb = _StreamBuilder()
+            bb.emit(
+                "call",
+                pc=0x022F62,
+                addr=e["f_preview"],
+                value=0x022F66,
+                sp=INIT_SP - 4,
+            )
+            bb.emit(
+                "call",
+                pc=e["f_preview"] + 4,
+                addr=KB_SOFTKEY_FORMAT,
+                value=e["f_preview"] + 8,
+                sp=INIT_SP - 8,
+            )
+            bb.emit(
+                "return",
+                pc=KB_SOFTKEY_FORMAT + 16,
+                addr=e["f_preview"] + 8,
+                sp=INIT_SP - 4,
+                er=post_fmt_er,
+            )
+            bb.emit(
+                "call",
+                pc=e["f_preview"] + 16,
+                addr=e["sm_f_preview"],
+                value=e["f_preview"] + 20,
+                sp=INIT_SP - 24,
+                er=(0, 0, er2_payload, 0x04028C, 0x44, 0x55, 0x66),
+            )
+            # Transient out-of-range write + immediate restore before return!
+            bb.emit(
+                "data_write",
+                pc=e["sm_f_preview"] + 16,
+                addr=er2_payload + bad_off,
+                value=0xAA,
+                width=1,
+                sp=INIT_SP - 24,
+            )
+            bb.emit(
+                "data_write",
+                pc=e["sm_f_preview"] + 20,
+                addr=er2_payload + bad_off,
+                value=0x00,
+                width=1,
+                sp=INIT_SP - 24,
+            )
+            bb.emit(
+                "return",
+                pc=e["sm_f_preview"] + 28,
+                addr=e["f_preview"] + 20,
+                sp=INIT_SP - 20,
+                er=(0, 0, er2_payload, 0, 0x44, 0x55, 0x66),
+            )
+            with self.assertRaises(ContractFailure) as ctx:
+                mon_bad.feed_all(bb.events)
+            self.assertEqual(ctx.exception.rule, "keybus.preview_bounds")
+
+        # Counterexample B: calling f_preview before stock panel_format_function_label -> keybus.preview_order
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit(
+            "call",
+            pc=0x022F62,
+            addr=e["f_preview"],
+            value=0x022F66,
+            sp=INIT_SP - 4,
+        )
+        bb.emit(
+            "call",
+            pc=e["f_preview"] + 16,
+            addr=e["sm_f_preview"],
+            value=e["f_preview"] + 20,
+            sp=INIT_SP - 24,
+            er=(0, 0, er2_payload, 0x04028C, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.preview_order")
+
+        # Counterexample C: function-pages (no FRAM allocation) issuing fram_wren via raw FRAM write -> fram.unauthorized
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit("jump", pc=0x00CF28, addr=e["press"], sp=INIT_SP - 4, er=er_save)
+        bb.emit(
+            "call",
+            pc=e["press"] + 8,
+            addr=e["fp_key"],
+            value=e["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0001, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=e["fp_key"] + 8,
+            addr=0x00387C,
+            value=e["fp_key"] + 12,
+            sp=INIT_SP - 28,
+        )
+        bb.emit(
+            "fram_wren",
+            board="fram",
+            pc=0x003946,
+            addr=0x0000,
+            value=0x0E,
+            initiator_pc=0x003946,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "fram.unauthorized")
+
+        # Counterexample D: corrupted ER2 (payload base + 1) passed to f_preview -> keybus.preview_bounds
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit(
+            "call",
+            pc=0x022F62,
+            addr=e["f_preview"],
+            value=0x022F66,
+            sp=INIT_SP - 4,
+        )
+        bb.emit(
+            "call",
+            pc=e["f_preview"] + 4,
+            addr=KB_SOFTKEY_FORMAT,
+            value=e["f_preview"] + 8,
+            sp=INIT_SP - 8,
+        )
+        bb.emit(
+            "return",
+            pc=KB_SOFTKEY_FORMAT + 16,
+            addr=e["f_preview"] + 8,
+            sp=INIT_SP - 4,
+            er=post_fmt_er,
+        )
+        bb.emit(
+            "call",
+            pc=e["f_preview"] + 16,
+            addr=e["sm_f_preview"],
+            value=e["f_preview"] + 20,
+            sp=INIT_SP - 24,
+            er=(0, 0, er2_payload + 1, 0x04028C, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.preview_bounds")
+
+        # Counterexample E: runaway f_preview callback exceeding max_callback_fg_insns -> keybus.budget
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit(
+            "call",
+            pc=0x022F62,
+            addr=e["f_preview"],
+            value=0x022F66,
+            sp=INIT_SP - 4,
+        )
+        bb.emit(
+            "call",
+            pc=e["f_preview"] + 4,
+            addr=KB_SOFTKEY_FORMAT,
+            value=e["f_preview"] + 8,
+            sp=INIT_SP - 8,
+        )
+        bb.emit(
+            "return",
+            pc=KB_SOFTKEY_FORMAT + 16,
+            addr=e["f_preview"] + 8,
+            sp=INIT_SP - 4,
+            er=post_fmt_er,
+        )
+        bb.emit(
+            "call",
+            pc=e["f_preview"] + 16,
+            addr=e["sm_f_preview"],
+            value=e["f_preview"] + 20,
+            sp=INIT_SP - 24,
+            er=(0, 0, er2_payload, 0x04028C, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=e["sm_f_preview"] + 28,
+            addr=e["f_preview"] + 20,
+            sp=INIT_SP - 20,
+            er=(0, 0, er2_payload, 0, 0x44, 0x55, 0x66),
+            fg_delta=100_000,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.budget")
+
+        # Counterexample F: f_preview calling an unexcepted helper in another actor (fp_key) -> exec.unexpected_call
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.emit(
+            "call",
+            pc=0x022F62,
+            addr=e["f_preview"],
+            value=0x022F66,
+            sp=INIT_SP - 4,
+        )
+        bb.emit(
+            "call",
+            pc=e["f_preview"] + 4,
+            addr=KB_SOFTKEY_FORMAT,
+            value=e["f_preview"] + 8,
+            sp=INIT_SP - 8,
+        )
+        bb.emit(
+            "return",
+            pc=KB_SOFTKEY_FORMAT + 16,
+            addr=e["f_preview"] + 8,
+            sp=INIT_SP - 4,
+            er=post_fmt_er,
+        )
+        bb.emit(
+            "call",
+            pc=e["f_preview"] + 16,
+            addr=e["sm_f_preview"],
+            value=e["f_preview"] + 20,
+            sp=INIT_SP - 24,
+            er=(0, 0, er2_payload, 0x04028C, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=e["sm_f_preview"] + 8,
+            addr=e["fp_key"],
+            value=e["sm_f_preview"] + 12,
+            sp=INIT_SP - 28,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "exec.unexpected_call")
+
+        # Counterexample G: even an explicitly excepted helper called from f_preview MUST NOT inherit
+        # preview write rights and fails keybus.preview_bounds on any payload write!
+        plan_with_exc = ComposedContractPlan(
+            scenario=plan.scenario,
+            contracts=plan.contracts,
+            main_sha256=plan.main_sha256,
+            panel_sha256=plan.panel_sha256,
+            actors=plan.actors,
+            lifecycle_slots=plan.lifecycle_slots,
+            exceptions=(
+                *plan.exceptions,
+                ContractException(
+                    id="test.sm_preview_lookup",
+                    actor="shift-multi",
+                    entry_or_phase="kb_f_preview",
+                    access_kind="call",
+                    lo=0x049020,
+                    hi=0x049022,
+                    rationale="test read-only lookup helper",
+                    test_ref="self",
+                ),
+            ),
+            keybus=plan.keybus,
+            auxiliary_actors=plan.auxiliary_actors,
+            require_lifecycle_hit=plan.require_lifecycle_hit,
+            require_scratch_hit=plan.require_scratch_hit,
+            require_keybus_hit=plan.require_keybus_hit,
+        )
+        mon_bad = AcceptanceContractMonitor(plan_with_exc)
+        bb = _StreamBuilder()
+        bb.emit(
+            "call",
+            pc=0x022F62,
+            addr=e["f_preview"],
+            value=0x022F66,
+            sp=INIT_SP - 4,
+        )
+        bb.emit(
+            "call",
+            pc=e["f_preview"] + 4,
+            addr=KB_SOFTKEY_FORMAT,
+            value=e["f_preview"] + 8,
+            sp=INIT_SP - 8,
+        )
+        bb.emit(
+            "return",
+            pc=KB_SOFTKEY_FORMAT + 16,
+            addr=e["f_preview"] + 8,
+            sp=INIT_SP - 4,
+            er=post_fmt_er,
+        )
+        bb.emit(
+            "call",
+            pc=e["f_preview"] + 16,
+            addr=e["sm_f_preview"],
+            value=e["f_preview"] + 20,
+            sp=INIT_SP - 24,
+            er=(0, 0, er2_payload, 0x04028C, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=e["sm_f_preview"] + 8,
+            addr=0x049020,
+            value=e["sm_f_preview"] + 12,
+            sp=INIT_SP - 28,
+        )
+        bb.emit(
+            "data_write",
+            pc=0x049030,
+            addr=er2_payload + 56,
+            value=0x55,
+            width=1,
+            sp=INIT_SP - 28,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "keybus.preview_bounds")
+
+    def test_keybus_scratch_lease_and_tail_call_integration(self) -> None:
+        """Combined lifecycle-bus + scratch-bus + key-bus: key-triggered workspace flows."""
+        main_img = bytearray(b"\xff" * 393216)
+        panel_img = bytes(b"\xff" * 393216)
+
+        lc_code = b"\x54\x70" * 128  # 0x48220..0x48320
+        lc_hook = bytes([0x5E]) + LC_SCHED_ENTRY.to_bytes(3, "big")
+        main_img[LC_CODE_START : LC_CODE_START + len(lc_code)] = lc_code
+        main_img[HOOK_ADDR : HOOK_ADDR + 4] = lc_hook
+
+        sb_code = b"\x54\x70" * 256  # 0x48400..0x48600
+        main_img[SB_CODE_START : SB_CODE_START + len(sb_code)] = sb_code
+        main_img[LC_HANDLERS_BASE : LC_HANDLERS_BASE + 4] = SB_LC_ENTRY.to_bytes(
+            4, "big"
+        )  # LC slot 0
+
+        kb_base = 0x041900
+        kb_code = b"\x54\x70" * 512  # 0x41900..0x41D00
+        main_img[kb_base : kb_base + len(kb_code)] = kb_code
+        main_img[KB_KBT1_START : KB_KBT1_START + 4] = KB_KBT1_MAGIC
+
+        entries = {
+            "turn": kb_base + 0x00,
+            "repeat": kb_base + 0x20,
+            "final": kb_base + 0x40,
+            "press": kb_base + 0x60,
+            "short_release": kb_base + 0x80,
+            "long_hold": kb_base + 0xA0,
+            "multi_press": kb_base + 0xC0,
+            "f_preview": kb_base + 0xE0,
+            "sw_scan_key": 0x04E000,
+            "sw_arm": 0x04E080,
+            "sw_acquire_pass": 0x04E100,
+            "sw_scan_tool": 0x04E180,
+            "fp_key": 0x049100,
+            "sm_f_preview": 0x041300,
+        }
+        kb_regions = [
+            Region(kb_base, kb_code, erased=True),
+            Region(KB_KBT1_START, KB_KBT1_MAGIC, erased=True),
+        ]
+        for hook_name, (hook_addr, is_jsr, _, _, _) in KB_HOOK_SPECS.items():
+            op = 0x5E if is_jsr else 0x5A
+            hb = bytes([op]) + entries[hook_name].to_bytes(3, "big")
+            main_img[hook_addr : hook_addr + 4] = hb
+            kb_regions.append(Region(hook_addr, hb))
+
+        sw_code = (
+            b"\x54\x70" * 256
+        )  # 0x4E000..0x4E200 (swr-sweep: workspace owner 5, 64 B)
+        main_img[0x04E000 : 0x04E000 + len(sw_code)] = sw_code
+        main_img[0x0402A0:0x0402A4] = entries["sw_scan_key"].to_bytes(4, "big")
+
+        fp_code = b"\x54\x70" * 128  # 0x49020..0x49120
+        main_img[0x049020 : 0x049020 + len(fp_code)] = fp_code
+        main_img[0x0402B0:0x0402B4] = entries["fp_key"].to_bytes(4, "big")
+
+        sm_code = b"\x54\x70" * 128  # 0x41280..0x41380
+        main_img[0x041280 : 0x041280 + len(sm_code)] = sm_code
+        main_img[0x040288:0x04028C] = entries["sm_f_preview"].to_bytes(4, "big")
+
+        plan = build_composed_contract_plan(
+            scenario="keybus_scratch_combo",
+            selected_contracts=("lifecycle-bus", "scratch-bus", "key-bus"),
+            patches=(
+                "lifecycle-bus",
+                "scratch-bus",
+                "key-bus",
+                "swr-sweep",
+                "function-pages",
+                "shift-multi",
+            ),
+            main_image=bytes(main_img),
+            panel_image=panel_img,
+            compiled_by_patch={
+                "lifecycle-bus": {
+                    "main": [
+                        Region(LC_CODE_START, lc_code, erased=True),
+                        Region(HOOK_ADDR, lc_hook),
+                    ]
+                },
+                "scratch-bus": {"main": [Region(SB_CODE_START, sb_code, erased=True)]},
+                "key-bus": {"main": kb_regions},
+                "swr-sweep": {"main": [Region(0x04E000, sw_code, erased=True)]},
+                "function-pages": {"main": [Region(0x049020, fp_code, erased=True)]},
+                "shift-multi": {"main": [Region(0x041280, sm_code, erased=True)]},
+            },
+        )
+        assert plan is not None
+        self.assertEqual(plan.actors["swr-sweep"].scratch_owner_id, 5)
+        self.assertEqual(plan.actors["swr-sweep"].max_scratch_bytes, 64)
+
+        def emit_lc_init(b: _StreamBuilder) -> None:
+            er_post = (1, 2, 3, 4, 0x44, 0x55, 0x66)
+            b.emit(
+                "call",
+                pc=HOOK_ADDR,
+                addr=LC_SCHED_ENTRY,
+                value=HOOK_CONT_ADDR,
+                sp=INIT_SP - 4,
+                er=er_post,
+            )
+            b.emit(
+                "call",
+                pc=LC_SCHED_ENTRY + 4,
+                addr=SCHED_STUB_ADDR,
+                value=LC_SCHED_ENTRY + 8,
+                sp=INIT_SP - 8,
+            )
+            b.emit(
+                "return",
+                pc=SCHED_STUB_ADDR + 16,
+                addr=LC_SCHED_ENTRY + 8,
+                sp=INIT_SP - 4,
+                er=er_post,
+                ccr=0x04,
+            )
+            b.emit(
+                "data_write",
+                pc=LC_SCHED_ENTRY + 16,
+                addr=LC_RAM_START,
+                value=1,
+                width=1,
+                sp=INIT_SP - 20,
+            )
+            b.emit(
+                "call",
+                pc=LC_DISPATCH_PC,
+                addr=SB_LC_ENTRY,
+                value=LC_DISPATCH_PC + 4,
+                sp=INIT_SP - 24,
+                er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+            )
+            b.emit(
+                "return",
+                pc=SB_LC_ENTRY + 20,
+                addr=LC_DISPATCH_PC + 4,
+                sp=INIT_SP - 20,
+                er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+            )
+            b.emit(
+                "return",
+                pc=LC_DISPATCH_PC + 20,
+                addr=HOOK_CONT_ADDR,
+                sp=INIT_SP,
+                er=er_post,
+                ccr=0x04,
+            )
+
+        er_save = (0x10, 0x20, 0x30, 0x40, 0x44, 0x55, 0x66)
+
+        # 1) Passing: _scan_key -> .Larm -> .Lacquire_pass -> jsr _sb_acquire -> jmp _sb_inspect
+        #    -> .Larm writes payload[0..64) -> returns -> next _scan_key tail-jumps _sb_finish
+        #    -> fp_key tail-jumps swr-sweep _scan_tool (ws_client) -> inspect & cleanup write!
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        emit_lc_init(b)
+
+        # Enter _kb_multi_press -> modal_key[0] (_scan_key)
+        b.emit(
+            "jump",
+            pc=0x00CF8C,
+            addr=entries["multi_press"],
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        b.emit(
+            "call",
+            pc=entries["multi_press"] + 8,
+            addr=entries["sw_scan_key"],
+            value=entries["multi_press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x032B, 0, 0, 0x0402A4, 0x44, 0x55, 0x66),
+        )
+        # _scan_key -> .Larm -> .Lacquire_pass
+        b.emit(
+            "call",
+            pc=entries["sw_scan_key"] + 8,
+            addr=entries["sw_arm"],
+            value=entries["sw_scan_key"] + 12,
+            sp=INIT_SP - 28,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "call",
+            pc=entries["sw_arm"] + 8,
+            addr=entries["sw_acquire_pass"],
+            value=entries["sw_arm"] + 12,
+            sp=INIT_SP - 32,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        # .Lacquire_pass calls _sb_acquire(owner=5, size=64, ttl=120)
+        b.emit(
+            "call",
+            pc=entries["sw_acquire_pass"] + 4,
+            addr=SB_ACQUIRE_ENTRY,
+            value=entries["sw_acquire_pass"] + 8,
+            sp=INIT_SP - 36,
+            er=(5, 64, 120, 0, 0x44, 0x55, 0x66),
+        )
+        for off in range(0, 96, 4):
+            b.emit(
+                "data_write",
+                pc=SB_ACQUIRE_ENTRY + 20,
+                addr=SB_PAYLOAD_START + off,
+                value=0,
+                width=4,
+                sp=INIT_SP - 36,
+            )
+        b.emit(
+            "return",
+            pc=SB_ACQUIRE_ENTRY + 40,
+            addr=entries["sw_acquire_pass"] + 8,
+            sp=INIT_SP - 32,
+            er=(0x0105, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        # .Lacquire_pass tail-jumps directly to _sb_inspect(0x0105) -> returns to .Larm!
+        b.emit(
+            "jump",
+            pc=entries["sw_acquire_pass"] + 16,
+            addr=SB_INSPECT_ENTRY,
+            sp=INIT_SP - 32,
+            er=(0x0105, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=SB_INSPECT_ENTRY + 24,
+            addr=entries["sw_arm"] + 12,
+            sp=INIT_SP - 28,
+            er=(2, SB_PAYLOAD_START, 0, 0, 0x44, 0x55, 0x66),
+        )
+        # .Larm writes legitimately inside granted [0, 64)
+        b.emit(
+            "data_write",
+            pc=entries["sw_arm"] + 16,
+            addr=SB_PAYLOAD_START,
+            value=0x1234,
+            width=2,
+            sp=INIT_SP - 28,
+        )
+        b.emit(
+            "data_write",
+            pc=entries["sw_arm"] + 20,
+            addr=SB_PAYLOAD_START + 60,
+            value=0x5678,
+            width=4,
+            sp=INIT_SP - 28,
+        )
+        # .Larm returns to _scan_key -> _scan_key returns 1 (consumed) -> _kb_multi_press returns
+        b.emit(
+            "return",
+            pc=entries["sw_arm"] + 28,
+            addr=entries["sw_scan_key"] + 12,
+            sp=INIT_SP - 24,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=entries["sw_scan_key"] + 20,
+            addr=entries["multi_press"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=entries["multi_press"] + 28,
+            addr=0x00BD10,
+            sp=INIT_SP,
+            er=er_save,
+        )
+
+        # Second press: _scan_key tail-jumps directly to _sb_finish(0x0105, reason=1)
+        # (returns 1 directly to _kb_multi_press, retiring _scan_key as consumed!)
+        b.emit(
+            "jump",
+            pc=0x00CF8C,
+            addr=entries["multi_press"],
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        b.emit(
+            "call",
+            pc=entries["multi_press"] + 8,
+            addr=entries["sw_scan_key"],
+            value=entries["multi_press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x032B, 0, 0, 0x0402A4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "jump",
+            pc=entries["sw_scan_key"] + 16,
+            addr=SB_FINISH_ENTRY,
+            sp=INIT_SP - 24,
+            er=(0x0105, 1, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=SB_FINISH_ENTRY + 24,
+            addr=entries["multi_press"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=entries["multi_press"] + 28,
+            addr=0x00BD10,
+            sp=INIT_SP,
+            er=er_save,
+        )
+
+        # Third press: modal_key[0] returns 0 -> modal_key[4] (fp_key) tail-jumps to
+        # swr-sweep _scan_tool (ws_client) which inspects CLEANUP lease and zero-clears payload!
+        b.emit(
+            "jump",
+            pc=0x00CF28,
+            addr=entries["press"],
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        b.emit(
+            "call",
+            pc=entries["press"] + 8,
+            addr=entries["sw_scan_key"],
+            value=entries["press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x0002, 0, 0, 0x0402A4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=entries["sw_scan_key"] + 20,
+            addr=entries["press"] + 12,
+            sp=INIT_SP - 20,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "call",
+            pc=entries["press"] + 16,
+            addr=entries["fp_key"],
+            value=entries["press"] + 20,
+            sp=INIT_SP - 24,
+            er=(0x0002, 0, 0, 0x0402B4, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "jump",
+            pc=entries["fp_key"] + 12,
+            addr=entries["sw_scan_tool"],
+            sp=INIT_SP - 24,
+            er=(0, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "call",
+            pc=entries["sw_scan_tool"] + 8,
+            addr=SB_INSPECT_ENTRY,
+            value=entries["sw_scan_tool"] + 12,
+            sp=INIT_SP - 28,
+            er=(0x0105, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=SB_INSPECT_ENTRY + 24,
+            addr=entries["sw_scan_tool"] + 12,
+            sp=INIT_SP - 24,
+            er=(3, SB_PAYLOAD_START, 1, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "data_write",
+            pc=entries["sw_scan_tool"] + 16,
+            addr=SB_PAYLOAD_START,
+            value=0,
+            width=4,
+            sp=INIT_SP - 24,
+        )
+        b.emit(
+            "return",
+            pc=entries["sw_scan_tool"] + 24,
+            addr=entries["press"] + 20,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=entries["press"] + 28,
+            addr=0x00CE90,
+            sp=INIT_SP,
+            er=er_save,
+        )
+
+        mon.feed_all(b.events)
+        stats = mon.finalize()
+        self.assertEqual(stats.keybus_dispatches, 3)
+        self.assertEqual(stats.keybus_modal_calls, 4)
+        self.assertEqual(stats.scratch_acquires, 1)
+        self.assertEqual(stats.scratch_inspects, 2)
+        self.assertEqual(stats.scratch_finishes, 1)
+
+        # Counterexample A: subsequent _scan_key writing payload without inspect() -> scratch.inspect_required
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        emit_lc_init(bb)
+        # First acquire + inspect + return (leaving ACTIVE lease, no active grant)
+        bb.emit(
+            "jump",
+            pc=0x00CF8C,
+            addr=entries["multi_press"],
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        bb.emit(
+            "call",
+            pc=entries["multi_press"] + 8,
+            addr=entries["sw_scan_key"],
+            value=entries["multi_press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x032B, 0, 0, 0x0402A4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=entries["sw_scan_key"] + 4,
+            addr=SB_ACQUIRE_ENTRY,
+            value=entries["sw_scan_key"] + 8,
+            sp=INIT_SP - 28,
+            er=(5, 64, 120, 0, 0x44, 0x55, 0x66),
+        )
+        for off in range(0, 96, 4):
+            bb.emit(
+                "data_write",
+                pc=SB_ACQUIRE_ENTRY + 20,
+                addr=SB_PAYLOAD_START + off,
+                value=0,
+                width=4,
+                sp=INIT_SP - 28,
+            )
+        bb.emit(
+            "return",
+            pc=SB_ACQUIRE_ENTRY + 40,
+            addr=entries["sw_scan_key"] + 8,
+            sp=INIT_SP - 24,
+            er=(0x0105, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=entries["sw_scan_key"] + 20,
+            addr=entries["multi_press"] + 12,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "return",
+            pc=entries["multi_press"] + 28,
+            addr=0x00BD10,
+            sp=INIT_SP,
+            er=er_save,
+        )
+        # Next _scan_key tries to write payload without inspect()
+        bb.emit(
+            "jump",
+            pc=0x00CF8C,
+            addr=entries["multi_press"],
+            sp=INIT_SP - 4,
+            er=er_save,
+        )
+        bb.emit(
+            "call",
+            pc=entries["multi_press"] + 8,
+            addr=entries["sw_scan_key"],
+            value=entries["multi_press"] + 12,
+            sp=INIT_SP - 24,
+            er=(0x032B, 0, 0, 0x0402A4, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "data_write",
+            pc=entries["sw_scan_key"] + 10,
+            addr=SB_PAYLOAD_START,
+            value=0xAA,
+            width=1,
+            sp=INIT_SP - 24,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "scratch.inspect_required")
+
+        # Counterexample B: f_preview callback calling _sb_inspect -> exec.unexpected_call
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        er2_payload = 0xFF8100
+        post_fmt_er = (0, 0, er2_payload + 124, 0, 0x44, 0x55, 0x66)
+        bb.emit(
+            "call",
+            pc=0x022F62,
+            addr=entries["f_preview"],
+            value=0x022F66,
+            sp=INIT_SP - 4,
+        )
+        bb.emit(
+            "call",
+            pc=entries["f_preview"] + 4,
+            addr=KB_SOFTKEY_FORMAT,
+            value=entries["f_preview"] + 8,
+            sp=INIT_SP - 8,
+        )
+        bb.emit(
+            "return",
+            pc=KB_SOFTKEY_FORMAT + 16,
+            addr=entries["f_preview"] + 8,
+            sp=INIT_SP - 4,
+            er=post_fmt_er,
+        )
+        bb.emit(
+            "call",
+            pc=entries["f_preview"] + 16,
+            addr=entries["sm_f_preview"],
+            value=entries["f_preview"] + 20,
+            sp=INIT_SP - 24,
+            er=(0, 0, er2_payload, 0x04028C, 0x44, 0x55, 0x66),
+        )
+        bb.emit(
+            "call",
+            pc=entries["sm_f_preview"] + 8,
+            addr=SB_INSPECT_ENTRY,
+            value=entries["sm_f_preview"] + 12,
+            sp=INIT_SP - 28,
+            er=(0x0105, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "exec.unexpected_call")
 
 
 if __name__ == "__main__":
