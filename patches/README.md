@@ -50,6 +50,12 @@ in the client manifest, not as overlapping physical RAM allocations. The
 - [Key bus](key-bus/README.md) gives the **F** key a shift layer. Tap for
   F-LIST, hold briefly to preview shortcuts or hold for two seconds for Menu.
   The other shortcuts below use this common handler.
+- [Clarifier Long-Press XIT Toggle](clar-xit/README.md) adds a 1-second
+  **`[CLAR]`** long-press on RX: from OFF it enables temporary **`TX` (XIT)**
+  in RAM without modifying saved Menu `05-18 CLAR SELECT`; while ON it toggles
+  **`RX` ↔ `TX`** while preserving the offset. Short-press acts on release to
+  turn Clarifier ON in saved `05-18` mode or OFF and restore `05-18` without
+  zeroing the offset. Requires `key-bus`.
 - [Mode & Sideband Select](mode-select/README.md) lets either dial choose a
   mode, band or SSB sideband. With Menu 11-07 on AUTO, each VFO remembers
   its own sideband on each band, including changes made over CAT.
@@ -165,6 +171,7 @@ conflict is declared, not that every combination has been tested.
 | [`band-filters`](band-filters/patch.toml) · [test](band-filters/bench-card.md) | `1.0.0` | Radio tested | MAIN: 0 | 0 | 0 | — | ifshift_preserve |
 | [`build-version`](build-version/patch.toml) · [test](build-version/bench-card.md) | `1.0.0` | Radio tested | MAIN: 376 | 0 | 0 | — | — |
 | [`cat-atas-tune`](cat-atas-tune/patch.toml) · [test](cat-atas-tune/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 180 | 0 | 0 | — | — |
+| [`clar-xit`](clar-xit/patch.toml) · [test](clar-xit/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 616 | 1 | 0 | key-bus | — |
 | [`data-wide-default`](data-wide-default/patch.toml) · [test](data-wide-default/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 0 | 0 | 0 | — | — |
 | [`display-bus`](display-bus/patch.toml) · [test](display-bus/bench-card.md) | `0.2.0` | Simulator tested | MAIN: 78 | 0 | 0 | — | — |
 | [`dual-tx-meter`](dual-tx-meter/patch.toml) · [test](dual-tx-meter/bench-card.md) | `1.0.0` | Radio tested | MAIN: 148, PANEL: 200 | 0 | 0 | — | — |
@@ -188,7 +195,7 @@ conflict is declared, not that every combination has been tested.
 | [`swr-replay`](swr-replay/patch.toml) · [test](swr-replay/bench-card.md) | `0.3.0` | Simulator tested | PANEL: 1794 | 0 | 0 | — | — |
 | [`swr-sweep`](swr-sweep/patch.toml) · [test](swr-sweep/bench-card.md) | `0.4.2` | Simulator tested | MAIN: 2940 | 52 | 0 | key-bus, function-pages, lifecycle-bus, scratch-bus, swr-meter, swr-replay, tx-bus | — |
 | [`tx-bus`](tx-bus/patch.toml) · [test](tx-bus/bench-card.md) | `0.4.2` | Simulator tested | MAIN: 944 | 6 | 0 | — | — |
-| [`us-60m-vfo`](us-60m-vfo/patch.toml) · [test](us-60m-vfo/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 556 | 0 | 0 | badge-bus | — |
+| [`us-60m-vfo`](us-60m-vfo/patch.toml) · [test](us-60m-vfo/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 592 | 0 | 0 | badge-bus | — |
 | [`vfo-dial-steps`](vfo-dial-steps/patch.toml) · [test](vfo-dial-steps/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 720 | 0 | 0 | — | — |
 | [`voice-memory-repeat`](voice-memory-repeat/patch.toml) · [test](voice-memory-repeat/bench-card.md) | `0.1.1` | Simulator tested | MAIN: 2032 | 22 | 0 | key-bus, lifecycle-bus, badge-bus | — |
 
@@ -209,6 +216,7 @@ Zero-based indexes in each [key table](key-bus/README.md).
 | Consumer | `press` | `short_release` | `long_hold` | `multi_press` | `f_chord` | `f_preview` | `modal_key` | `turn` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | [`atas-tune`](atas-tune/patch.toml) | — | — | — | — | 9 | — | — | — |
+| [`clar-xit`](clar-xit/patch.toml) | 4 | 4 | 4 | — | — | — | — | — |
 | [`function-pages`](function-pages/patch.toml) | — | — | — | — | — | — | 4 | 0 |
 | [`menu-favorites`](menu-favorites/patch.toml) | 2, 3, 5 | 2, 3, 5 | 2, 3, 5 | 2, 3, 5 | 2, 3, 5 | 0 | 2 | — |
 | [`mode-select`](mode-select/patch.toml) | — | — | — | — | — | — | 5 | 2 |

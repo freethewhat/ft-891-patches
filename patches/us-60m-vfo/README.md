@@ -40,7 +40,7 @@ Driven by the same eligibility classifier as TX:
 
 ## Footprint and hooks
 
-- MAIN code: 556 bytes at `0x4F000`. Scratch RAM: 0 B. FRAM: 0 B.
+- MAIN code: 592 bytes at `0x4F000`. Scratch RAM: 0 B. FRAM: 0 B.
 - MAIN hooks: `0x026BA0`, `0x027594` (`vfo_check_tx_freq_allowed`), `0x02BBEC` (`tx_power_get_effective`).
 - Badge Bus slot 3: `0x4D00C`.
 

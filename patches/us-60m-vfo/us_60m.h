@@ -34,6 +34,8 @@ typedef struct {
     uint8_t vfo_temp_and_tx_flags;
     uint8_t menu_clar_select;
     uint8_t vfo_a_clarifier_flags;
+    uint32_t clar_xit_marker;
+    uint8_t clar_xit_state;
     uint8_t active_mem_ch;
     uint8_t operating_mode;
     uint32_t active_vfo_freq_hz;
@@ -66,9 +68,15 @@ static inline uint8_t us60m_classify_vfo(
     if ((s->vfo_memory_mode_flags & 0x7Eu) != 0u) return US60M_NONE;
     if ((s->proc_eq_and_split_flags & 0x10u) != 0u) return US60M_NONE;
     if ((s->vfo_temp_and_tx_flags & 0x20u) != 0u) return US60M_NONE;
-    if (((s->menu_clar_select & 0x03u) != 0u) &&
-        ((s->vfo_a_clarifier_flags & 0x80u) != 0u)) {
-        return US60M_NONE;
+    if ((s->vfo_a_clarifier_flags & 0x80u) != 0u) {
+        uint8_t eff = s->menu_clar_select;
+        if (s->clar_xit_marker == 0x43585431u &&
+            (s->clar_xit_state & 0x80u) != 0u) {
+            eff = s->clar_xit_state;
+        }
+        if ((eff & 0x03u) != 0u) {
+            return US60M_NONE;
+        }
     }
     if ((raw_mode & 0x80u) != 0u) return US60M_NONE;
 

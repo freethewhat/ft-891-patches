@@ -1,0 +1,5 @@
+audience = "operator"
+section = "Added"
+summary = "Clarifier Long-Press XIT Toggle (clar-xit): adds a 1-second [CLAR] long-press on the normal RX screen via key-bus—from OFF it turns Clarifier ON directly in temporary TX (XIT) mode in RAM without altering saved Menu 05-18 CLAR SELECT, and while ON it toggles RX/TX while keeping the offset intact. Short-press acts on release to turn Clarifier ON in saved 05-18 mode or turn it OFF and restore 05-18 without zeroing the offset; menus, popups, scope, and scan stop stay instant and stock, and TX blocks changes. MAIN 01-10 mod (1 B RAM, 0 B FRAM). Simulator tested only."
+mods = ["clar-xit"]
+links = ["https://github.com/rwjblue/ft-891-patches/issues/187"]

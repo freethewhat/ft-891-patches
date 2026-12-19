@@ -1,0 +1,111 @@
+name = "FT-891 Clarifier Long-Press XIT Toggle"
+version = "0.1.0"
+note = "Adds 1-second [CLAR] long-press on the normal RX screen: when Clarifier is OFF, long-press enables TX Clarifier (XIT) temporarily in RAM without overwriting Menu 05-18 CLAR SELECT; when Clarifier is ON, long-press toggles between RX and TX while keeping Clarifier active and preserving the offset. Short-press acts on release to turn Clarifier ON in saved 05-18 mode or turn it OFF and restore saved 05-18 without zeroing the offset. Menus, popups, scope, and scan stop stay instant and stock; TX blocks changes. Requires key-bus. Uses 1 B RAM (0xff8f4e) and 0 B FRAM."
+requires = ["key-bus"]
+
+[testing]
+status = "cpu"
+note = "Simulator-verified in dual-MCU RadioSim (short/long [CLAR] from OFF and ON, saved RX/TX/TRX 05-18 preservation across power cycles and menu saves, RX/TX synth offset routing, TX mid-hold guard, instant stock behavior in menus/popups/scan, external OFF auto-clear, and stacking with softkey-pages, band-filters, and menu-favorites)."
+
+[allocations]
+fram = []
+
+[[allocations.main_ram]]
+start = 0xff8f4e
+end = 0xff8f4f
+note = "1 B Clarifier temporary RAM override (bit 7 active, bit 6 press armed, bits 1..0 temp mode 0=RX/1=TX)"
+
+[target.main]
+release = "01-10"
+
+[[target.main.place]]
+address = 0x402e0
+sources = ["entry.s"]
+over = "erased"
+size = 612
+
+# CXT1: lets optional readers (such as us-60m-vfo) call 0x405fc to resolve
+# effective Clarifier mode (r0l = 0/1/2, preserves r0h and er1..er6).
+[[target.main.bytes]]
+address = 0x405f8
+hex = "43585431"
+expect = "ffffffff"
+
+[[target.main.place]]
+address = 0x405fc
+sources = ["api.s"]
+over = "erased"
+size = 4
+
+# key-bus press[4] ([CLAR], 0x40000 + 4 * 4)
+[[target.main.ptr]]
+address = 0x40010
+symbol = "_cx_press"
+over = "erased"
+
+# key-bus short_release[4] ([CLAR], 0x40080 + 4 * 4)
+[[target.main.ptr]]
+address = 0x40090
+symbol = "_cx_short_release"
+over = "erased"
+
+# key-bus long_hold[4] ([CLAR], 0x40100 + 4 * 4)
+[[target.main.ptr]]
+address = 0x40110
+symbol = "_cx_long_hold"
+over = "erased"
+
+# vfo_apply_rx_clarifier_offset: route RX offset through effective mode
+[[target.main.hook]]
+address = 0x0267a4
+insn = "jmp"
+symbol = "_cx_rx_clar"
+
+# vfo_apply_tx_clarifier_offset (after wait_display/operating_mode guards): route TX offset through effective mode
+[[target.main.hook]]
+address = 0x0267c4
+insn = "jmp"
+symbol = "_cx_tx_clar"
+
+# panel_build_operating_payload: render CLAR RX/TX/TRX from effective mode and clear override when OFF
+[[target.main.hook]]
+address = 0x022c62
+insn = "jmp"
+symbol = "_cx_panel_clar"
+
+[target.main.symbols]
+clar_xit_state = 0xff8f4e
+menu_clar_select = 0xff8d80
+clarifier_flags = 0xff2072
+vfo_a_clarifier_flags = 0xff20cc
+key_event_flags = 0xff200f
+wait_display_flags = 0xff2011
+mox_flags = 0xff2018
+cw_spot_flags = 0xff2019
+vfo_temp_and_tx_flags = 0xff201a
+radio_mode_flags = 0xff2023
+cw_edit_and_list_flags = 0xff2024
+scan_status_flags = 0xff2026
+tuner_active_flags = 0xff202b
+panel_tx_trigger_flags = 0xff2030
+panel_popup_screen_flags = 0xff2031
+panel_list_screen_flags = 0xff2032
+panel_test_mode_flags = 0xff2033
+cat_control_flags = 0xff2034
+panel_special_mode_flags = 0xff2045
+atas_active_and_tx_flags = 0xff2054
+tx_rx_seq_state = 0xff23fc
+softkey_saved_slot_idx = 0xff2427
+io_phdr = 0xfffba4
+vfo_load_rx = 0x003a52
+vfo_mark_dirty = 0x003b7e
+panel_popup_aux_close = 0x004024
+softkey_assign_and_save = 0x00bb36
+toast_overlay_clear = 0x00bcdc
+key_press_dispatch = 0x00d23c
+beep_long_hold_confirm = 0x01e83a
+tx_rx_is_idle_or_rx_check = 0x02eebe
+clar_offset_apply = 0x0267d8
+clar_offset_rts = 0x0267fc
+panel_clar_off = 0x022c6c
+panel_clar_after_mode = 0x022cf8

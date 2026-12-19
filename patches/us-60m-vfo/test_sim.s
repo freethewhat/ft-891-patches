@@ -8,6 +8,7 @@
 	.global vfo_a_freq_hz, vfo_b_mode, vfo_b_freq_hz, synth_tx_effective_hz
 	.global vfo_direct_freq_hz_buf, vfo_memory_mode_flags, proc_eq_and_split_flags
 	.global menu_clar_select, active_mem_ch
+	.global clar_xit_marker, clar_xit_state
 
 jumper_config_lo:		.space 1
 region_band_config_flags:	.space 1
@@ -23,6 +24,7 @@ vfo_memory_mode_flags:		.space 1
 proc_eq_and_split_flags:	.space 1
 menu_clar_select:		.space 1
 active_mem_ch:			.space 1
+clar_xit_state:			.space 1
 mock_stock_allow:		.space 1
 mock_stock_calls:		.space 1
 	.align 4
@@ -31,6 +33,7 @@ vfo_a_freq_hz:			.space 4
 vfo_b_freq_hz:			.space 4
 synth_tx_effective_hz:		.space 4
 vfo_direct_freq_hz_buf:		.space 4
+clar_xit_marker:		.space 4
 	.align 4
 	.space 256
 stack_top:
@@ -38,6 +41,7 @@ stack_top:
 	.text
 	.align 2
 	.global _main, vfo_check_tx_freq_allowed, tx_power_clamp_passthrough
+	.global clar_xit_effective_mode
 
 vfo_check_tx_freq_allowed:
 	mov.b	@mock_stock_calls:24, r0l
@@ -54,6 +58,15 @@ vfo_check_tx_freq_allowed:
 tx_power_clamp_passthrough:
 	rts
 
+clar_xit_effective_mode:
+	mov.b	@clar_xit_state:24, r0l
+	btst	#7, r0l
+	bne	.Lcxem_ovr
+	mov.b	@menu_clar_select:24, r0l
+.Lcxem_ovr:
+	and.b	#0x03, r0l
+	rts
+
 reset_us_vfo:
 	mov.b	#0x18, r0l
 	mov.b	r0l, @jumper_config_lo:24
@@ -68,7 +81,10 @@ reset_us_vfo:
 	mov.b	r0l, @proc_eq_and_split_flags:24
 	mov.b	r0l, @menu_clar_select:24
 	mov.b	r0l, @active_mem_ch:24
+	mov.b	r0l, @clar_xit_state:24
 	mov.b	r0l, @mock_stock_allow:24
+	mov.l	#0xffffffff, er0
+	mov.l	er0, @clar_xit_marker:24
 	mov.b	#0x80, r0l
 	mov.b	r0l, @vfo_memory_mode_flags:24
 	rts
@@ -257,6 +273,27 @@ _main:
 	mov.b	r0l, @menu_clar_select:24	; TX CLAR (XIT)
 	jsr	@_us60m_check_tx:24
 	bcs	.Lfail4
+
+	; clar-xit CXT1 temporary XIT denied even when saved menu_clar_select=RX
+	sub.b	r0l, r0l
+	mov.b	r0l, @menu_clar_select:24
+	mov.l	#0x43585431, er0
+	mov.l	er0, @clar_xit_marker:24
+	mov.b	#0x81, r0l			; temp TX (XIT)
+	mov.b	r0l, @clar_xit_state:24
+	jsr	@_us60m_check_tx:24
+	bcs	.Lfail4
+	mov.b	#0x80, r0l			; temp RX (RIT) allowed even if menu=TX
+	mov.b	r0l, @clar_xit_state:24
+	mov.b	#1, r0l
+	mov.b	r0l, @menu_clar_select:24
+	jsr	@_us60m_check_tx:24
+	bcc	.Lfail4
+	sub.b	r0l, r0l
+	mov.b	r0l, @clar_xit_state:24
+	mov.b	r0l, @menu_clar_select:24
+	mov.l	#0xffffffff, er0
+	mov.l	er0, @clar_xit_marker:24
 
 	; CW AUTO MODE denied
 	sub.b	r0l, r0l
