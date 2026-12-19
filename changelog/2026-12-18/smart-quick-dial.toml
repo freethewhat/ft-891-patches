@@ -1,0 +1,5 @@
+audience = "operator"
+section = "Added"
+summary = "Smart Quick Dial: adds a mode-aware AUTO option (500 Hz in CW/RTTY/DATA, 1 kHz in LSB/USB) alongside 1/5/10/50/100/500 kHz fixed steps in Menu 14-01 QUICK DIAL (CAT EX14010;-EX14016;) with consistent [CLAR] reset on 10kHz, and makes VFO-A Quick Dial sticky across Main VFO fine tuning in plain VFO while preserving stock Memory->MT focus clearing. Standalone MAIN 01-10 mod (0 B RAM, 0 B FRAM); supersedes upstream quickdial_fine. Simulator only."
+mods = ["smart-quick-dial"]
+links = ["https://github.com/rwjblue/ft-891-patches/issues/178"]
