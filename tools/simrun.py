@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from tools.patchbuild import binutils_dir, compile_c, read_spec
+from tools.sim_contracts import run_lifecycle_scratch_suite
 
 ROOT = Path(__file__).resolve().parents[1]
 START_S = ROOT / "tests" / "h8" / "start.s"
@@ -76,7 +77,10 @@ def find_study_dir(explicit: Path | None = None) -> Path | None:
 def build_mit_elf_sim(study_dir: Path) -> Path:
     core_dir = study_dir / "sim" / "core"
     runner_src = study_dir / "sim" / "tools" / "h8sx_elf_run.c"
-    inputs = (core_dir / "h8sx.h", core_dir / "h8sx.c", runner_src)
+    inputs = [core_dir / "h8sx.h", core_dir / "h8sx.c", runner_src]
+    board_h = core_dir / "ft891_board.h"
+    if board_h.is_file():
+        inputs.insert(1, board_h)
     h = hashlib.sha256()
     for p in inputs:
         h.update(p.name.encode("utf-8"))
@@ -263,6 +267,11 @@ def main():
         default=None,
         help="path to rwjblue/ft-891-firmware-study checkout (or set FT891_STUDY_DIR)",
     )
+    cli.add_argument(
+        "--assert-contracts",
+        action="store_true",
+        help="run stock-free observer-backed contract assertions on unmodified provider bytes",
+    )
     cli.add_argument("patch", nargs="*", help="optional patch names under patches/")
     args = cli.parse_args()
 
@@ -278,6 +287,33 @@ def main():
         run_patch_sim(patch_dir, bindir, sim, gcc_image=args.gcc_image)
     if not dirs:
         print("No patches/*/test_sim.s harnesses yet; simulator gate verified.")
+
+    if args.assert_contracts:
+        selected = set(args.patch) if args.patch else {"lifecycle-bus", "scratch-bus"}
+        contract_suites = {
+            "lifecycle-scratch": frozenset({"lifecycle-bus", "scratch-bus"}),
+        }
+        ran_any = False
+        for suite_name, required in contract_suites.items():
+            if required <= selected:
+                metrics = run_lifecycle_scratch_suite(
+                    ROOT, bindir, sim, gcc_image=args.gcc_image
+                )
+                print(
+                    f"PASS H8SX contracts ({suite_name}): "
+                    f"run={metrics['total_insns']}/{metrics['run_insn_ceiling']} insns, "
+                    f"max_cb={metrics['max_callback_insns']}/{metrics['callback_insn_ceiling']} insns, "
+                    f"max_stack={metrics['max_callback_stack_bytes']}/{metrics['callback_stack_ceiling']} B, "
+                    f"events={metrics['events_emitted']}, "
+                    f"host_median_off={metrics['host_median_off_ms']}ms "
+                    f"on={metrics['host_median_on_ms']}ms"
+                )
+                ran_any = True
+        if not ran_any:
+            raise RuntimeError(
+                f"--assert-contracts: no contract suite matches selected patches "
+                f"{sorted(selected)} (need lifecycle-bus + scratch-bus); unselected != passed"
+            )
     return 0
 
 

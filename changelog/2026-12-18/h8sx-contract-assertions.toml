@@ -1,0 +1,4 @@
+audience = "developer"
+section = "Added"
+summary = "Add stock-free H8SX patch contract verification (`tools/sim_contracts.py` and `tools/simrun.py --assert-contracts`) running unmodified linked `lifecycle-bus` and `scratch-bus` provider bytes against a test-only slot-1 borrower and negative fixtures (discarded OOB read, restored transient OOB write, post-confirm use, missing callback, image-hash mismatch, and truncated stream), wired into the H8SX Build & Sim CI job."
+links = ["https://github.com/rwjblue/ft-891-firmware-study/issues/476"]
