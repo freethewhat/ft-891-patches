@@ -1,0 +1,135 @@
+name = "FT-891 VFO Dial Steps"
+version = "0.1.0"
+note = "Extends Menu 14-02 (SSB), 14-03 (AM), and 14-05 (CW/RTTY/DATA) with 50 Hz, 100 Hz, and 10Hz/1kHz tuning steps (500 Hz / 1 kHz grid-snapped with [FAST]), caps Clarifier (RIT/XIT) at <= 10 Hz, preserves stock-compatible CAT EX1403 indices, and stores all extended bits inside the stock 200-byte menu block (0 B extra RAM, 0 B extra FRAM) for atomic persistence across power cycles, factory resets, Operating Profiles, and stock rollback. Standalone MAIN 01-10 mod. Simulator tested only."
+requires = []
+
+[testing]
+status = "cpu"
+note = "Simulator-verified in dual-MCU RadioSim (menu scroll/labels/reset, normal & FAST grid-snapped VFO tuning, Clarifier cap, CAT EX1402/1403/1405, power-cycle persistence, factory reset, Operating Profiles save/recall, and stacking with quickdial_fine + UPSTREAM_RECOMMENDED)."
+
+[allocations]
+main_ram = []
+fram = []
+
+[target.main]
+release = "01-10"
+
+[[target.main.place]]
+address = 0x4f800
+sources = ["entry.s"]
+over = "erased"
+size = 720
+
+# VFO tuning step lookup: SSB/CW/RTTY/DATA branch (replaces jsr 0x02769a)
+[[target.main.hook]]
+address = 0x02765e
+insn = "jmp"
+symbol = "_vds_ssb_cw_step"
+
+# VFO tuning step lookup: AM branch (replaces jsr 0x0276e6)
+[[target.main.hook]]
+address = 0x027686
+insn = "jmp"
+symbol = "_vds_am_step"
+
+# Clarifier (RIT/XIT) step lookup: cap at <= 10 Hz (replaces jsr 0x02769a)
+[[target.main.hook]]
+address = 0x027404
+insn = "jsr"
+symbol = "_vds_clar_step"
+
+# Menu 14-02 (index 0x6c) jump-table entries
+[[target.main.ptr]]
+address = 0x01000e
+symbol = "_vds_1402_inc"
+
+[[target.main.ptr]]
+address = 0x010bf8
+symbol = "_vds_1402_dec"
+
+[[target.main.ptr]]
+address = 0x01174e
+symbol = "_vds_1402_is_default"
+
+[[target.main.ptr]]
+address = 0x0121a2
+symbol = "_vds_1402_reset"
+
+[[target.main.ptr]]
+address = 0x012bb4
+symbol = "_vds_1402_format"
+
+[[target.main.ptr]]
+address = 0x015c54
+symbol = "_vds_1402_cat_write"
+
+[[target.main.ptr]]
+address = 0x0171ec
+symbol = "_vds_1402_cat_read"
+
+# Menu 14-03 (index 0x6d) jump-table entries
+[[target.main.ptr]]
+address = 0x010012
+symbol = "_vds_1403_inc"
+
+[[target.main.ptr]]
+address = 0x010bfc
+symbol = "_vds_1403_dec"
+
+[[target.main.ptr]]
+address = 0x011752
+symbol = "_vds_1403_is_default"
+
+[[target.main.ptr]]
+address = 0x0121a6
+symbol = "_vds_1403_reset"
+
+[[target.main.ptr]]
+address = 0x012bb8
+symbol = "_vds_1403_format"
+
+[[target.main.ptr]]
+address = 0x015c58
+symbol = "_vds_1403_cat_write"
+
+[[target.main.ptr]]
+address = 0x0171f0
+symbol = "_vds_1403_cat_read"
+
+# Menu 14-05 (index 0x6f) jump-table entries
+[[target.main.ptr]]
+address = 0x01001a
+symbol = "_vds_1405_inc"
+
+[[target.main.ptr]]
+address = 0x010c04
+symbol = "_vds_1405_dec"
+
+[[target.main.ptr]]
+address = 0x01175a
+symbol = "_vds_1405_is_default"
+
+[[target.main.ptr]]
+address = 0x0121ae
+symbol = "_vds_1405_reset"
+
+[[target.main.ptr]]
+address = 0x012bc0
+symbol = "_vds_1405_format"
+
+[[target.main.ptr]]
+address = 0x015c60
+symbol = "_vds_1405_cat_write"
+
+[[target.main.ptr]]
+address = 0x0171f8
+symbol = "_vds_1405_cat_read"
+
+[target.main.symbols]
+mode_is_ssb = 0x003e22
+menu_cat_ex_send_digit = 0x017322
+menu_fmt_copy = 0x02a7d6
+cat_param_buf = 0xff81ce
+fast_and_lock_flags = 0xff8cd2
+menu_dial_step_flags = 0xff8dab
+menu_am_fm_ch_step_flags = 0xff8dac
