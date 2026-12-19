@@ -162,6 +162,41 @@ _main:
 	bne .Lbad
 	sub.b r0l, r0l
 	mov.b r0l, @atas_active_and_tx_flags:24
+
+	; Preserve callee-saved ER4..ER6 across both in-band and out-of-band starts.
+	mov.l #0x000402c0, er4
+	mov.l #0x00329300, er5
+	mov.l #0x00390401, er6
+	sub.b r0l, r0l
+	mov.b r0l, @stub_band_ok:24
+	mov.b #1, r0l
+	mov.b r0l, @held_keys:24
+	mov.w #0x0101, r0
+	jsr @tx_call:24
+	cmp.b #1, r0l
+	bne .Lbad
+	cmp.l #0x000402c0, er4
+	bne .Lbad
+	cmp.l #0x00329300, er5
+	bne .Lbad
+	cmp.l #0x00390401, er6
+	bne .Lbad
+
+	mov.b #1, r0l
+	mov.b r0l, @stub_band_ok:24
+	mov.w #0x0101, r0
+	jsr @tx_call:24
+	cmp.b #1, r0l
+	bne .Lbad
+	cmp.l #0x000402c0, er4
+	bne .Lbad
+	cmp.l #0x00329300, er5
+	bne .Lbad
+	cmp.l #0x00390401, er6
+	bne .Lbad
+	mov.w #0x0102, r0
+	jsr @tx_call:24
+
 	sub.l er0, er0
 	rts
 .Lbad:

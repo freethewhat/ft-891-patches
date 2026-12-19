@@ -1,0 +1,4 @@
+audience = "developer"
+section = "Fixed"
+summary = "Preserve callee-saved ER4-ER6 across stock tx_band_check_update in TX Bus start requests."
+links = ["https://github.com/rwjblue/ft-891-patches/issues/209"]
