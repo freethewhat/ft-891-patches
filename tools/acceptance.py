@@ -1438,23 +1438,6 @@ class DistributionPresetStack:
             panel = session.stock_panel
         return main, panel
 
-    @classmethod
-    def stack_snapshot(cls, session: AcceptanceSession) -> bytes:
-        spec = cls._distribution_spec
-        if cls.fill_build_version:
-            return session.boot_snapshot(
-                spec.local_patches,
-                spec.upstream_patches,
-                stock_panel=cls.stock_panel,
-                main_transform=lambda main: cls.fill_slots(main, spec),
-                cache_tag=spec.vs_reply,
-            )[0]
-        return session.boot_snapshot(
-            spec.local_patches,
-            spec.upstream_patches,
-            stock_panel=cls.stock_panel,
-        )[0]
-
 
 class RecommendedDistStack(DistributionPresetStack):
     """Latest published Recommended distribution stack (MAIN + PANEL + build-version)."""
@@ -1523,16 +1506,6 @@ class EmbeddedMainStack(ReportedMainStack):
         main, _ = session.build_stack(cls.patches, cls.upstream_patches)
         return cls.fill_slots(main), session.stock_panel
 
-    @classmethod
-    def stack_snapshot(cls, session: AcceptanceSession) -> bytes:
-        return session.boot_snapshot(
-            cls.patches,
-            cls.upstream_patches,
-            stock_panel=True,
-            main_transform=cls.fill_slots,
-            cache_tag=cls.vs_reply,
-        )[0]
-
 
 class RadioTestCase(unittest.TestCase):
     """Ember-QUnit-inspired base class for FT-891 dual-MCU acceptance tests.
@@ -1575,6 +1548,11 @@ class RadioTestCase(unittest.TestCase):
         return main, panel
 
     @classmethod
+    def stack_fram_setup(cls) -> tuple[Callable[[bytearray], None], str] | None:
+        """Optional ``(fram_transform, cache_tag)`` applied after initial boot + power cycle."""
+        return None
+
+    @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
         try:
@@ -1604,7 +1582,7 @@ class RadioTestCase(unittest.TestCase):
                     f"image.custom_snapshot_unsupported: {cls.__name__} overrides "
                     f"stack_snapshot() on {snap_owner.__name__} without overriding "
                     "stack_images(); migrate custom image/FRAM setup to stack_images() "
-                    "before running --assert-contracts"
+                    "or stack_fram_setup() before running --assert-contracts"
                 )
             cls._stack_images = cls.stack_images(session)
             cls._boot_snapshot = None
@@ -1614,10 +1592,26 @@ class RadioTestCase(unittest.TestCase):
 
     @classmethod
     def stack_snapshot(cls, session: AcceptanceSession) -> bytes:
+        fram_setup = cls.stack_fram_setup()
+        fram_transform, cache_tag = fram_setup if fram_setup is not None else (None, "")
+        img_owner = next(
+            (c for c in cls.__mro__ if "stack_images" in c.__dict__),
+            RadioTestCase,
+        )
+        if img_owner is not RadioTestCase:
+            main, panel = cls.stack_images(session)
+            return session.snapshot_images(
+                main,
+                panel,
+                fram_transform=fram_transform,
+                cache_tag=cache_tag,
+            )[0]
         return session.boot_snapshot(
             cls.resolved_patches,
             cls.resolved_upstream_patches,
             stock_panel=cls.stock_panel,
+            fram_transform=fram_transform,
+            cache_tag=cache_tag,
         )[0]
 
     def setUp(self) -> None:
@@ -1649,6 +1643,15 @@ class RadioTestCase(unittest.TestCase):
                 try:
                     self._session._arm_wdt(self.sim)
                     self._session._boot_to_settled_operating(self.sim)
+                    fram_setup = self.stack_fram_setup()
+                    if fram_setup is not None:
+                        fram_transform, _ = fram_setup
+                        fram = bytearray(self.sim.fram_bytes())
+                        fram_transform(fram)
+                        self.sim.load_fram(bytes(fram))
+                        self.sim.power_cycle()
+                        self._session._arm_wdt(self.sim)
+                        self._session._boot_to_settled_operating(self.sim)
                     self._boot_snapshot = self.sim.snapshot()
                 except BaseException:
                     obs_sim.close()

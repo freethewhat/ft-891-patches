@@ -1181,6 +1181,94 @@ class AcceptanceHarnessOfflineTests(unittest.TestCase):
             parse_nul_paths("docs/a.md\0README.md\0"), ["docs/a.md", "README.md"]
         )
 
+    def test_radio_test_case_stack_snapshot_delegates_to_stack_images_and_fram_setup(
+        self,
+    ) -> None:
+        from tools.patchbuild import ROOT
+
+        # Guard against patch acceptance modules bypassing stack_images()/stack_fram_setup().
+        for mod in discover_acceptance_modules():
+            src = mod.read_text(encoding="utf-8")
+            rel = mod.relative_to(ROOT).as_posix()
+            if rel.startswith("patches/"):
+                self.assertNotIn(
+                    "def stack_snapshot(",
+                    src,
+                    f"{rel} should override stack_images() or stack_fram_setup(), not stack_snapshot()",
+                )
+            elif "def stack_snapshot(" in src:
+                self.assertIn(
+                    "def stack_images(",
+                    src,
+                    f"{rel} overrides stack_snapshot() without stack_images()",
+                )
+
+        calls: list[tuple[str, object]] = []
+
+        class _FakeSession:
+            def snapshot_images(
+                self, main, panel, *, fram_transform=None, cache_tag=""
+            ):
+                calls.append(
+                    ("snapshot_images", (main, panel, fram_transform, cache_tag))
+                )
+                return (b"img-snap", b"lcd")
+
+            def boot_snapshot(
+                self,
+                patches,
+                upstream_patches,
+                *,
+                stock_panel=False,
+                fram_transform=None,
+                cache_tag="",
+            ):
+                calls.append(
+                    (
+                        "boot_snapshot",
+                        (
+                            patches,
+                            upstream_patches,
+                            stock_panel,
+                            fram_transform,
+                            cache_tag,
+                        ),
+                    )
+                )
+                return (b"boot-snap", b"lcd")
+
+        def _tx(fram: bytearray) -> None:
+            fram[0] = 0x5A
+
+        class _CustomImagesCase(RadioTestCase):
+            @classmethod
+            def stack_images(cls, session):
+                return (b"CUSTOM_MAIN", b"CUSTOM_PANEL")
+
+            @classmethod
+            def stack_fram_setup(cls):
+                return (_tx, "custom-fram")
+
+        class _FramOnlyCase(RadioTestCase):
+            resolved_patches = ("key-bus",)
+            resolved_upstream_patches = ()
+
+            @classmethod
+            def stack_fram_setup(cls):
+                return (_tx, "fram-only")
+
+        sess = _FakeSession()
+        self.assertEqual(_CustomImagesCase.stack_snapshot(sess), b"img-snap")  # type: ignore[arg-type]
+        self.assertEqual(
+            calls[-1],
+            ("snapshot_images", (b"CUSTOM_MAIN", b"CUSTOM_PANEL", _tx, "custom-fram")),
+        )
+        self.assertEqual(_FramOnlyCase.stack_snapshot(sess), b"boot-snap")  # type: ignore[arg-type]
+        self.assertEqual(
+            calls[-1],
+            ("boot_snapshot", (("key-bus",), (), False, _tx, "fram-only")),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

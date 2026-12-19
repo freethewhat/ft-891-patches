@@ -48,7 +48,7 @@ class StopProbe(RadioTestCase):
     clear_gate = None  # No interrupt wrapper for baseline measurements.
 
     @classmethod
-    def stack_snapshot(cls, session):
+    def stack_images(cls, session):
         fixtures = {FIXTURE: {"stall_ms": cls.stall_ms}}
         if cls.clear_gate is not None:
             # Import the owners' actual symbols; don't allocate mirrors.
@@ -79,7 +79,7 @@ class StopProbe(RadioTestCase):
                     _apply_region_checked(
                         image, written, region, board="main", owner=spec.root.name
                     )
-        return session.snapshot_images(bytes(image), panel)[0]
+        return bytes(image), panel
 
     def start_probe(self):
         self.cat("FA014200000;MD02;")

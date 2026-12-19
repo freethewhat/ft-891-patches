@@ -15,6 +15,11 @@ class BenchKitAcceptanceTests(RadioTestCase):
     _panels: dict[str, bytes]
 
     @classmethod
+    def stack_images(cls, session):
+        # Bench-kit pairs boot emitted board images directly; skip the unused stock build.
+        return b"", b""
+
+    @classmethod
     def stack_snapshot(cls, session):
         # Bench-kit pairs boot emitted board images directly; skip the unused stock boot.
         return b""

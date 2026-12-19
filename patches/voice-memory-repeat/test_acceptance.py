@@ -604,13 +604,13 @@ class VoiceMemoryRepeatTxBusGuardTests(_VoiceRepeatHelpers, RadioTestCase):
     )
 
     @classmethod
-    def stack_snapshot(cls, session):
+    def stack_images(cls, session):
         main, panel = session.build_stack(cls.patches)
         assert main[0x42500:0x42504] == bytes.fromhex("54015301")
         assert main[0x02E670] == 0x5E
         image = bytearray(main)
         image[0x02E670:0x02E674] = bytes.fromhex("5e02f0a6")
-        return session.snapshot_images(bytes(image), panel)[0]
+        return bytes(image), panel
 
     def _set_main_ram(self, addr: int, data: bytes) -> None:
         snapshot = bytearray(self.sim.snapshot())
