@@ -80,6 +80,12 @@ in the client manifest, not as overlapping physical RAM allocations. The
   shortcut assignable to plain soft keys, Shift favorites, and Shift MULTI.
   [Profiles](profiles/README.md) opens four settings
   slots from **MODS → PROFL**. A profile is not a full settings backup.
+- [Smart Quick Dial](smart-quick-dial/README.md) adds a mode-aware `AUTO`
+  option (`500 Hz` CW/RTTY/DATA, `1 kHz` LSB/USB) alongside `1/5/10/50/100/500 kHz`
+  fixed steps in Menu `14-01 QUICK DIAL` (CAT `EX14010;`–`EX14016;`), fixes
+  `[CLAR]` reset parity on `10kHz`, and keeps VFO-A Quick Dial sticky across
+  Main VFO fine tuning in plain VFO. Standalone MAIN mod (0 B RAM, 0 B FRAM);
+  choose this **or** upstream `quickdial_fine`, not both.
 
 ## Change what the radio remembers or shows
 
@@ -169,6 +175,7 @@ conflict is declared, not that every combination has been tested.
 | [`s-meter-hold`](s-meter-hold/patch.toml) · [test](s-meter-hold/bench-card.md) | `0.1.1` | Simulator tested | MAIN: 616 | 64 | 0 | badge-bus | — |
 | [`scratch-bus`](scratch-bus/patch.toml) · [test](scratch-bus/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 322 | 104 | 0 | lifecycle-bus | — |
 | [`shift-multi`](shift-multi/patch.toml) · [test](shift-multi/bench-card.md) | `0.6.2` | Simulator tested | MAIN: 2472 | 7 | 3 | key-bus | — |
+| [`smart-quick-dial`](smart-quick-dial/patch.toml) · [test](smart-quick-dial/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 496 | 0 | 0 | — | quickdial_fine |
 | [`softkey-pages`](softkey-pages/patch.toml) · [test](softkey-pages/bench-card.md) | `2.1.1` | Simulator tested | MAIN: 5039 | 92 | 112 | key-bus | modekeys |
 | [`swr-hold`](swr-hold/patch.toml) · [test](swr-hold/bench-card.md) | `0.1.2` | Simulator tested | MAIN: 540 | 10 | 0 | badge-bus, swr-meter | — |
 | [`swr-meter`](swr-meter/patch.toml) · [test](swr-meter/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 104 | 0 | 0 | — | — |

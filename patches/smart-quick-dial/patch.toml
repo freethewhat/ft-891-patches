@@ -1,0 +1,89 @@
+name = "FT-891 Smart Quick Dial"
+version = "0.1.0"
+note = "Adds mode-aware AUTO step (500 Hz in CW/RTTY/DATA, 1 kHz in LSB/USB) alongside 1/5/10/50/100/500 kHz fixed steps in Menu 14-01 QUICK DIAL (CAT EX14010;-EX14016;), fixes [CLAR] reset and default-indicator parity on 10kHz, and makes VFO-A Quick Dial sticky across main VFO fine tuning in plain VFO while preserving stock Memory->MT focus clearing. Standalone MAIN 01-10 mod (0 B RAM, 0 B FRAM); supersedes upstream quickdial_fine. Simulator tested only."
+conflicts = ["quickdial_fine"]
+
+[testing]
+status = "cpu"
+note = "Simulator-verified in dual-MCU RadioSim (Menu 14-01, CAT EX1401, CW/SSB/RTTY/DATA grid snapping, Sticky Quick Dial, soft-key exit, Memory->MT focus clearing, and stacking); awaiting physical radio check."
+
+[allocations]
+main_ram = []
+fram = []
+
+[target.main]
+release = "01-10"
+
+[[target.main.place]]
+address = 0x4f400
+sources = ["entry.s"]
+over = "erased"
+size = 496
+
+# Menu 14-01 (index 0x6b) jump-table pointers
+[[target.main.ptr]]
+address = 0x01000a
+symbol = "_sqd_menu_inc"
+over = "stock"
+expect = "00010758"
+
+[[target.main.ptr]]
+address = 0x010bf4
+symbol = "_sqd_menu_dec"
+over = "stock"
+expect = "000112e2"
+
+[[target.main.ptr]]
+address = 0x01174a
+symbol = "_sqd_menu_is_default"
+over = "stock"
+expect = "00011d84"
+
+[[target.main.ptr]]
+address = 0x01219e
+symbol = "_sqd_menu_reset_default"
+over = "stock"
+expect = "0001279a"
+
+[[target.main.ptr]]
+address = 0x012bb0
+symbol = "_sqd_menu_format_value"
+over = "stock"
+expect = "0001356e"
+
+[[target.main.ptr]]
+address = 0x015c50
+symbol = "_sqd_cat_ex_write"
+over = "stock"
+expect = "00016c7e"
+
+[[target.main.ptr]]
+address = 0x0171e8
+symbol = "_sqd_cat_ex_read"
+over = "stock"
+expect = "000178b6"
+
+# vfo_get_tuning_step_hz: SSB/CW/RTTY/DATA Quick Dial branch entry
+[[target.main.hook]]
+address = 0x027734
+insn = "jmp"
+symbol = "_sqd_get_step"
+expect = "6a3800ff"
+
+# main_dial_step_dispatch: jsr softkey_clear_focus_flags
+[[target.main.hook]]
+address = 0x00b6bc
+insn = "jsr"
+symbol = "_sqd_dial_sticky"
+expect = "5e003f3c"
+
+[target.main.symbols]
+softkey_clear_focus_flags = 0x003f3c
+cat_send_response = 0x01936a
+memcpy_bytes = 0x02a7d6
+quick_dial_rounding_flags = 0xff201c
+operating_mode = 0xff2070
+cat_cmd_param_0 = 0xff81ce
+cat_cmd_param_1 = 0xff81cf
+vfo_memory_mode_flags = 0xff8cd0
+menu_quick_dial = 0xff8daa
