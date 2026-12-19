@@ -339,7 +339,8 @@ class StackedSmartQuickDialAcceptance(RadioTestCase):
         self.assertEqual(self.ram(MAIN_SOFTKEY_AND_SCOPE_FLAGS, 1)[0] & 0xC0, 0x80)
 
     def test_stacking_coexistence(self) -> None:
-        self.cat("EX14016;MD03;FA007030000;PC050;", wait_ms=160)
+        for command in ("EX14016;", "MD03;", "FA007030000;", "PC050;"):
+            self.assertEqual(self.cat(command, wait_ms=160), "", command)
         # Bind CW P1 [A]=WDH (DSP bar, FUNC:10), [B]=IPO (toggle, FUNC:05), [C]=SPD (adjustable, FUNC:30)
         self.assert_cat("FK01W,MODEKEYS,CWA,FUNC:10;", "FK01V,MODEKEYS,CWA,FUNC:10;")
         self.assert_cat("FK01W,MODEKEYS,CWB,FUNC:05;", "FK01V,MODEKEYS,CWB,FUNC:05;")
