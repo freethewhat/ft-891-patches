@@ -1,8 +1,9 @@
 ; MAIN 01-10, foreground only. R0 = owner:operation. Quick Tune (1)
 ; and SWR Sweep (2) share one request. Bit 2 retains sweep ownership
 ; until the stock sequencer finishes teardown.
-; Status, cancel and Quick Tune feedback clobber R0 and CCR only. Start has stock band-check
-; clobbers. Never defer a denied request or cancel a stock TX source.
+; Status, cancel and Quick Tune feedback clobber R0 and CCR only. Start preserves
+; callee-saved ER4-6 across stock band-check calls. Never defer a denied request
+; or cancel a stock TX source.
 	.h8300sx
 	.include "include/rx_guards.inc"
 	.text
@@ -308,12 +309,14 @@ _txb_power_cap:
 	beq .Lno:16
 
 	; Enforce stock TX band limits before starting carrier.
-	mov.w r1, @-er7
+	stm.l	er4-er6, @-er7
+	mov.w	r1, @-er7
 	jsr	@tx_band_check_update:24
 	bcc	.Loob:8
 	jsr	@vfo_load_rx:24		; band check selects TX in SPLIT
 
-	mov.w @er7+, r1
+	mov.w	@er7+, r1
+	ldm.l	@er7+, er4-er6
 	; The short scan watchdog includes startup. Normal stop is earlier.
 	mov.b	@panel_enc1_raw:24, r0l
 	mov.b	r0l, @txb_enc1_snap:24
@@ -331,9 +334,10 @@ _txb_power_cap:
 	rts
 
 .Loob:
-	adds #2, er7
+	adds	#2, er7
 	jsr	@vfo_load_rx:24
 	jsr	@beep_error_tone:24
+	ldm.l	@er7+, er4-er6
 	mov.b	#1, r0l
 	rts
 

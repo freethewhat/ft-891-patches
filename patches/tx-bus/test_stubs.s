@@ -87,6 +87,10 @@ vfo_load_rx:
 	rts
 	.global tx_band_check_update
 tx_band_check_update:
+	; Mirror stock tx_band_check_update clobbering callee-saved registers.
+	mov.l	#0xdead0004, er4
+	mov.l	#0xdead0005, er5
+	mov.l	#0xdead0006, er6
 	mov.b	@stub_band_ok:24, r0l
 	cmp.b	#0, r0l
 	beq	.Lsb_no:16
