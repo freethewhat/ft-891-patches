@@ -786,6 +786,7 @@ class AcceptanceSession:
         stock_main: bytes,
         stock_panel: bytes,
         radiosim_mod: Any,
+        study_dir: Path | None = None,
         gcc_image: str | None = None,
         flash_patches_dir: Path | None = None,
         boot_settle_ms: int = 6200,
@@ -796,6 +797,7 @@ class AcceptanceSession:
         self.stock_main = stock_main
         self.stock_panel = stock_panel
         self.radiosim = radiosim_mod
+        self.study_dir = study_dir
         self.gcc_image = gcc_image
         self.flash_patches_dir = flash_patches_dir
         self.boot_settle_ms = boot_settle_ms
@@ -804,6 +806,7 @@ class AcceptanceSession:
             raise ValueError("wdt_timeout_ms must be between 1 and 350")
         self.wdt_timeout_ms = wdt_timeout_ms
         self.snapshot_cache_dir = snapshot_cache_dir
+        self._latest_distribution: dict[str, Any] | None = None
         self._bindir: Path | None = None
         self._compiled_patches: dict[str, dict[str, list[Region]]] = (
             dict(compiled_patches) if compiled_patches else {}
@@ -825,6 +828,17 @@ class AcceptanceSession:
         if self._sim is None:
             self._sim = self.radiosim.RadioSim()
         return self._sim
+
+    def latest_distribution(self) -> dict[str, Any]:
+        """Load and cache the latest firmware distribution snapshot from ``study_dir``."""
+        if self._latest_distribution is None:
+            if self.study_dir is None:
+                raise AcceptanceConfigError(
+                    "AcceptanceSession.study_dir is not configured; cannot load "
+                    "data/firmware-distributions/<latest>.json from ft-891-firmware-study."
+                )
+            self._latest_distribution = load_latest_distribution(self.study_dir)
+        return self._latest_distribution
 
     def compile_local_patch(self, name: str) -> dict[str, list[Region]]:
         if name in self._compiled_patches:
@@ -1065,11 +1079,13 @@ def get_active_session() -> AcceptanceSession:
         main_path=Path(main_env).expanduser() if main_env else None,
         panel_path=Path(panel_env).expanduser() if panel_env else None,
     )
-    radiosim_mod = import_radiosim()
+    resolved_study_dir = discover_study_dir()
+    radiosim_mod = import_radiosim(resolved_study_dir)
     session = AcceptanceSession(
         stock_main=stock_main,
         stock_panel=stock_panel,
         radiosim_mod=radiosim_mod,
+        study_dir=resolved_study_dir,
         gcc_image=os.environ.get("FT891_GCC_IMAGE") or None,
         flash_patches_dir=discover_flash_patches_dir(),
     )
@@ -1102,80 +1118,341 @@ def fill_build_version_slots(
     return bytes(image)
 
 
-RECOMMENDED_LOCAL_PATCHES: tuple[str, ...] = (
-    "key-bus",
-    "display-bus",
-    "menu-favorites",
-    "mode-select",
-    "softkey-pages",
-    "shift-multi",
-    "dual-tx-meter",
-    "band-filters",
-    "data-wide-default",
-    "lifecycle-bus",
-    "function-pages",
-    "profiles",
-    "tx-bus",
-    "quick-tune",
-    "dynamic-power",
-)
+_DIST_FILE_RE = re.compile(r"^([1-9][0-9]*)\.json$")
 
 
-class RecommendedDistStack:
-    """Exact 20-patch Distribution 6 Recommended stack (MAIN + PANEL).
+@dataclass(frozen=True)
+class DistributionStackSpec:
+    """Resolved acceptance patch stack derived from a firmware distribution snapshot."""
 
-    Mirrors ``ft-891-firmware-study`` ``presets.recommended``:
-    11 local catalog mods + 4 shared providers + 2 automatic MAIN patches
-    (``build-version``, ``panel-relay``) + 3 pinned upstream ``rwjblue/891flash`` mods.
-    """
+    revision: int
+    preset: str
+    baseline_local_patches: tuple[str, ...]
+    local_patches: tuple[str, ...]
+    upstream_patches: tuple[str, ...]
+    menu_code: bytes
+    ver_code: bytes
+    vs_reply: str
 
-    patches: tuple[str, ...] = (
-        *RECOMMENDED_LOCAL_PATCHES,
-        "build-version",
-        "panel-relay",
+
+def _format_distribution_vs_reply(
+    revision: int, code: str, patch_ids: Sequence[str]
+) -> str:
+    prefix = f"VS2026-12-18,dist{revision:03d},{code}"
+    if not patch_ids:
+        return f"{prefix};"
+    full = f"{prefix},{','.join(patch_ids)};"
+    if len(full) <= 127:
+        return full
+    parts: list[str] = []
+    for pid in patch_ids:
+        candidate = f"{prefix},{','.join([*parts, pid])},...;"
+        if len(candidate) > 127:
+            break
+        parts.append(pid)
+    if parts:
+        return f"{prefix},{','.join(parts)},...;"
+    return f"{prefix},...;"
+
+
+def _dedupe_preserve(items: Sequence[str]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
+def load_latest_distribution(study_dir: Path) -> dict[str, Any]:
+    """Load the highest-revision JSON snapshot from ``<study_dir>/data/firmware-distributions``."""
+    dist_dir = study_dir / "data" / "firmware-distributions"
+    if not dist_dir.is_dir():
+        raise AcceptanceConfigError(
+            f"missing firmware distributions directory: {dist_dir}"
+        )
+    candidates: list[tuple[int, Path]] = []
+    for entry in dist_dir.iterdir():
+        match = _DIST_FILE_RE.match(entry.name)
+        if match and entry.is_file():
+            candidates.append((int(match.group(1)), entry))
+    if not candidates:
+        raise AcceptanceConfigError(
+            f"no numbered firmware distribution JSON files found in {dist_dir}"
+        )
+    expected_rev, latest_path = max(candidates, key=lambda pair: pair[0])
+    doc = json.loads(latest_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{latest_path}: distribution snapshot must be a JSON object")
+    if doc.get("revision") != expected_rev:
+        raise ValueError(
+            f"{latest_path}: revision {doc.get('revision')!r} does not match filename {expected_rev}"
+        )
+    if (
+        not isinstance(doc.get("firmware"), dict)
+        or not isinstance(doc["firmware"].get("patches"), dict)
+        or not isinstance(doc.get("provenance"), dict)
+    ):
+        raise ValueError(
+            f"{latest_path}: distribution snapshot missing 'firmware.patches' or 'provenance' object"
+        )
+    return doc
+
+
+def resolve_distribution_preset(
+    dist: dict[str, Any],
+    preset: str = "recommended",
+    *,
+    include_automatic_main: bool = True,
+    extra_patches: Sequence[str] = (),
+    extra_upstream_patches: Sequence[str] = (),
+) -> DistributionStackSpec:
+    """Resolve a distribution preset into local + upstream patch lists and build-version slots."""
+    revision = dist.get("revision")
+    if type(revision) is not int or not 1 <= revision <= 999:
+        raise ValueError(
+            f"distribution revision must be an int in 1..999, got {revision!r}"
+        )
+    firmware = dist.get("firmware")
+    provenance = dist.get("provenance")
+    if not isinstance(firmware, dict) or not isinstance(provenance, dict):
+        raise ValueError("distribution snapshot missing 'firmware' or 'provenance'")
+    patches_meta = firmware.get("patches")
+    if not isinstance(patches_meta, dict):
+        raise ValueError("distribution snapshot missing 'firmware.patches'")
+
+    catalog_raw = firmware.get("catalog")
+    presets_raw = firmware.get("presets")
+    automatic_raw = firmware.get("automaticMain", ())
+    if not isinstance(catalog_raw, list) or not isinstance(presets_raw, dict):
+        raise ValueError("distribution firmware section missing 'catalog' or 'presets'")
+    if preset not in presets_raw or not isinstance(presets_raw[preset], list):
+        raise ValueError(f"unknown distribution preset {preset!r}")
+    if not isinstance(automatic_raw, (list, tuple)):
+        raise ValueError("distribution firmware.automaticMain must be a list")
+
+    catalog_by_id: dict[str, dict[str, Any]] = {}
+    for entry in catalog_raw:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("id"), str)
+            or type(entry.get("bitIndex")) is not int
+        ):
+            raise ValueError(f"invalid catalog entry: {entry!r}")
+        catalog_by_id[entry["id"]] = entry
+
+    expanded_catalog: set[str] = set()
+    expanded_providers: list[str] = []
+    seen_providers: set[str] = set()
+    visiting: set[str] = set()
+
+    def _visit(pid: str) -> None:
+        if pid in expanded_catalog or pid in seen_providers:
+            return
+        if pid in visiting:
+            raise ValueError(f"cyclic patch dependency involving {pid!r}")
+        entry = catalog_by_id.get(pid)
+        patch_meta = patches_meta.get(pid)
+        prov_meta = provenance.get(pid)
+        if not isinstance(patch_meta, dict):
+            raise ValueError(
+                f"distribution preset {preset!r} references unknown patch {pid!r}"
+            )
+        if not isinstance(prov_meta, dict) or not isinstance(prov_meta.get("url"), str):
+            raise ValueError(f"distribution snapshot missing provenance.{pid}.url")
+        visiting.add(pid)
+        reqs_sources: list[Any] = []
+        if entry is not None:
+            reqs_sources.append(entry.get("requires", ()))
+        reqs_sources.append(patch_meta.get("requires", ()))
+        for reqs in reqs_sources:
+            if not isinstance(reqs, (list, tuple)):
+                raise ValueError(f"patch {pid!r}: requires must be a list")
+            for req in reqs:
+                if not isinstance(req, str):
+                    raise ValueError(f"patch {pid!r}: non-string requirement {req!r}")
+                _visit(req)
+        visiting.remove(pid)
+        if entry is not None:
+            expanded_catalog.add(pid)
+        else:
+            seen_providers.add(pid)
+            expanded_providers.append(pid)
+
+    for pid in presets_raw[preset]:
+        if not isinstance(pid, str):
+            raise ValueError(
+                f"distribution preset {preset!r} has non-string id {pid!r}"
+            )
+        _visit(pid)
+
+    expanded_ordered = sorted(
+        expanded_catalog, key=lambda pid: (catalog_by_id[pid]["bitIndex"], pid)
     )
-    upstream_patches: tuple[str, ...] = UPSTREAM_RECOMMENDED
+
+    baseline_local: list[str] = []
+    baseline_upstream: list[str] = []
+
+    def _classify_patch(pid: str) -> None:
+        prov_meta = provenance.get(pid)
+        if not isinstance(prov_meta, dict) or not isinstance(prov_meta.get("url"), str):
+            raise ValueError(f"distribution snapshot missing provenance.{pid}.url")
+        url = prov_meta["url"]
+        if url.startswith("./patches/"):
+            baseline_local.append(pid)
+        else:
+            pin_entry = UPSTREAM_PATCHES.get(pid)
+            if pin_entry is None:
+                raise ValueError(
+                    f"distribution preset {preset!r} requires upstream mod {pid!r} "
+                    "missing from data/891flash.toml"
+                )
+            expected_file = pin_entry["file"]
+            url_file = url.rsplit("/", 1)[-1]
+            if url_file != expected_file:
+                raise ValueError(
+                    f"distribution provenance.{pid}.url file {url_file!r} "
+                    f"does not match data/891flash.toml ({expected_file!r})"
+                )
+            baseline_upstream.append(expected_file.removesuffix(".patch.json"))
+
+    for pid in expanded_providers:
+        _classify_patch(pid)
+    for pid in expanded_ordered:
+        _classify_patch(pid)
+
+    local_list = list(baseline_local)
+    if include_automatic_main:
+        for auto_id in automatic_raw:
+            if not isinstance(auto_id, str):
+                raise ValueError(f"non-string automaticMain entry {auto_id!r}")
+            prov_meta = provenance.get(auto_id)
+            if (
+                not isinstance(prov_meta, dict)
+                or not isinstance(prov_meta.get("url"), str)
+                or not prov_meta["url"].startswith("./patches/")
+            ):
+                raise ValueError(
+                    f"distribution automaticMain entry {auto_id!r} must be a local patch"
+                )
+            local_list.append(auto_id)
+
+    local_list.extend(extra_patches)
+    upstream_list = [*baseline_upstream, *extra_upstream_patches]
+
+    tag = "GM" if preset == "recommended-modekeys" else "GG"
+    code = f"{revision:03d}{tag}00000"
+    menu_code = code.encode("ascii")
+    ver_code = f"MAIN:{code}     ".encode("ascii")
+    vs_reply = _format_distribution_vs_reply(revision, code, expanded_ordered)
+
+    return DistributionStackSpec(
+        revision=revision,
+        preset=preset,
+        baseline_local_patches=_dedupe_preserve(baseline_local),
+        local_patches=_dedupe_preserve(local_list),
+        upstream_patches=_dedupe_preserve(upstream_list),
+        menu_code=menu_code,
+        ver_code=ver_code,
+        vs_reply=vs_reply,
+    )
+
+
+class DistributionPresetStack:
+    """Mixin that resolves its patch stack from the latest firmware distribution snapshot."""
+
+    distribution_preset: str = "recommended"
+    include_automatic_main: bool = True
+    fill_build_version: bool = True
+    extra_patches: tuple[str, ...] = ()
+    extra_upstream_patches: tuple[str, ...] = ()
     stock_panel = False
-    menu_code = b"006GG00000"
-    ver_code = b"MAIN:006GG00000     "
-    vs_reply = (
-        "VS2026-12-18,dist006,006GG00000,voltmeter,bandupdown,quickdial_fine,"
-        "key-bus,menu-favorites,shift-multi,dual-tx-meter,...;"
-    )
+
+    _distribution_spec: DistributionStackSpec
+    baseline_patches: tuple[str, ...] = ()
+    resolved_patches: tuple[str, ...] = ()
+    resolved_upstream_patches: tuple[str, ...] = ()
+    distribution_revision: int = 0
+    vs_reply: str = ""
 
     @classmethod
-    def fill_slots(cls, main: bytes) -> bytes:
+    def resolve_distribution_spec(
+        cls, session: AcceptanceSession
+    ) -> DistributionStackSpec:
+        return resolve_distribution_preset(
+            session.latest_distribution(),
+            cls.distribution_preset,
+            include_automatic_main=cls.include_automatic_main,
+            extra_patches=cls.extra_patches,
+            extra_upstream_patches=cls.extra_upstream_patches,
+        )
+
+    @classmethod
+    def _prepare_stack(
+        cls, session: AcceptanceSession
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        spec = cls.resolve_distribution_spec(session)
+        cls._distribution_spec = spec
+        cls.baseline_patches = spec.baseline_local_patches
+        cls.resolved_patches = spec.local_patches
+        cls.resolved_upstream_patches = spec.upstream_patches
+        cls.distribution_revision = spec.revision
+        cls.vs_reply = spec.vs_reply
+        return spec.local_patches, spec.upstream_patches
+
+    @classmethod
+    def fill_slots(
+        cls, main: bytes, spec: DistributionStackSpec | None = None
+    ) -> bytes:
+        active = spec or cls._distribution_spec
         return fill_build_version_slots(
             main,
-            menu_code=cls.menu_code,
-            ver_code=cls.ver_code,
-            vs_reply=cls.vs_reply,
+            menu_code=active.menu_code,
+            ver_code=active.ver_code,
+            vs_reply=active.vs_reply,
         )
 
     @classmethod
     def stack_snapshot(cls, session: AcceptanceSession) -> bytes:
+        spec = cls._distribution_spec
+        if cls.fill_build_version:
+            return session.boot_snapshot(
+                spec.local_patches,
+                spec.upstream_patches,
+                stock_panel=cls.stock_panel,
+                main_transform=lambda main: cls.fill_slots(main, spec),
+                cache_tag=spec.vs_reply,
+            )[0]
         return session.boot_snapshot(
-            cls.patches,
-            cls.upstream_patches,
+            spec.local_patches,
+            spec.upstream_patches,
             stock_panel=cls.stock_panel,
-            main_transform=cls.fill_slots,
-            cache_tag=cls.vs_reply,
         )[0]
 
 
-class RecommendedModeKeysStack(RecommendedDistStack):
-    """Exact 20-patch Distribution 6 Recommended (Per-Mode Soft Keys) stack."""
+class RecommendedDistStack(DistributionPresetStack):
+    """Latest published Recommended distribution stack (MAIN + PANEL + build-version)."""
 
-    patches: tuple[str, ...] = tuple(
-        p for p in RecommendedDistStack.patches if p != "softkey-pages"
-    )
-    upstream_patches: tuple[str, ...] = (*UPSTREAM_RECOMMENDED, "ft891_modekeys")
-    menu_code = b"006GM00000"
-    ver_code = b"MAIN:006GM00000     "
-    vs_reply = (
-        "VS2026-12-18,dist006,006GM00000,voltmeter,bandupdown,quickdial_fine,"
-        "modekeys,key-bus,menu-favorites,shift-multi,...;"
-    )
+    distribution_preset = "recommended"
+    include_automatic_main = True
+    fill_build_version = True
+
+
+class RecommendedModeKeysStack(DistributionPresetStack):
+    """Latest published Recommended (Per-Mode Soft Keys) distribution stack."""
+
+    distribution_preset = "recommended-modekeys"
+    include_automatic_main = True
+    fill_build_version = True
+
+
+class RecommendedLayeredStack(DistributionPresetStack):
+    """Latest published Recommended preset without build-version slots, for layering optional mods."""
+
+    distribution_preset = "recommended"
+    include_automatic_main = False
+    fill_build_version = False
 
 
 class ReportedMainStack:
@@ -1239,11 +1516,21 @@ class RadioTestCase(unittest.TestCase):
 
     patches: tuple[str, ...] = ()
     upstream_patches: tuple[str, ...] = ()
+    resolved_patches: tuple[str, ...] = ()
+    resolved_upstream_patches: tuple[str, ...] = ()
     stock_panel = False
 
     _session: AcceptanceSession
     _boot_snapshot: bytes
     sim: Any
+
+    @classmethod
+    def _prepare_stack(
+        cls, session: AcceptanceSession
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        cls.resolved_patches = cls.patches
+        cls.resolved_upstream_patches = cls.upstream_patches
+        return cls.patches, cls.upstream_patches
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1253,7 +1540,8 @@ class RadioTestCase(unittest.TestCase):
         except AcceptanceConfigError as exc:
             raise unittest.SkipTest(str(exc)) from exc
 
-        if cls.upstream_patches and session.flash_patches_dir is None:
+        _, upstream_patches = cls._prepare_stack(session)
+        if upstream_patches and session.flash_patches_dir is None:
             raise unittest.SkipTest(
                 "upstream 891flash patches directory not found "
                 f"(set FT891_FLASH_DIR to rwjblue/891flash at {FLASH_REVISION})"
@@ -1265,7 +1553,9 @@ class RadioTestCase(unittest.TestCase):
     @classmethod
     def stack_snapshot(cls, session: AcceptanceSession) -> bytes:
         return session.boot_snapshot(
-            cls.patches, cls.upstream_patches, stock_panel=cls.stock_panel
+            cls.resolved_patches,
+            cls.resolved_upstream_patches,
+            stock_panel=cls.stock_panel,
         )[0]
 
     def setUp(self) -> None:
@@ -2482,6 +2772,7 @@ def _init_worker(
         stock_main=stock_main,
         stock_panel=stock_panel,
         radiosim_mod=radiosim_mod,
+        study_dir=study_dir,
         gcc_image=gcc_image,
         flash_patches_dir=flash_patches_dir,
         snapshot_cache_dir=snapshot_cache_dir,
@@ -2764,6 +3055,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         stock_main=stock_main,
         stock_panel=stock_panel,
         radiosim_mod=radiosim_mod,
+        study_dir=resolved_study_dir,
         gcc_image=args.gcc_image,
         flash_patches_dir=flash_patches_dir,
     )

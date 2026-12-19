@@ -381,7 +381,7 @@ class VfoDialStepsProfilesAcceptance(RadioTestCase):
 
 class VfoDialStepsStackingAcceptance(RadioTestCase):
     patches = ("vfo-dial-steps",)
-    upstream_patches = UPSTREAM_RECOMMENDED
+    upstream_patches = (*UPSTREAM_RECOMMENDED, "ft891_quickdial_fine")
 
     def test_stacks_cleanly_with_quickdial_fine_and_recommended(self) -> None:
         self.cat("MD02;FA007200000;EX14025;FS1;", wait_ms=120)

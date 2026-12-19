@@ -9,10 +9,9 @@ DATA PTT, CAT TX1;, and Quick Tune.
 from __future__ import annotations
 
 from tools.acceptance import (
-    RECOMMENDED_LOCAL_PATCHES,
-    UPSTREAM_RECOMMENDED,
     RadioTestCase,
     RecommendedDistStack,
+    RecommendedLayeredStack,
 )
 
 
@@ -23,7 +22,7 @@ def _parse_int_cat(reply: str, prefix: str) -> int:
 
 
 class PotaAndDigitalJourneys(RecommendedDistStack, RadioTestCase):
-    """POTA band/VFO/Split/Memory hopping on the exact 20-patch Recommended stack."""
+    """POTA band/VFO/Split/Memory hopping on the latest Recommended stack."""
 
     def test_pota_band_vfo_split_and_memory_hopping(self) -> None:
         # 1. Start on 40m (BS03) CW, set narrow filter / DNR / IF shift; hop to
@@ -104,18 +103,16 @@ class PotaAndDigitalJourneys(RecommendedDistStack, RadioTestCase):
         self.assert_wdt_healthy()
 
 
-class DigitalCatPollingJourneys(RadioTestCase):
+class DigitalCatPollingJourneys(RecommendedLayeredStack, RadioTestCase):
     """WSJT-X/Hamlib CAT polling loop on Recommended + Badges + CAT ATAS stack."""
 
-    patches = (
-        *RECOMMENDED_LOCAL_PATCHES,
+    extra_patches = (
         "badge-bus",
         "swr-meter",
         "swr-hold",
         "s-meter-hold",
         "cat-atas-tune",
     )
-    upstream_patches = UPSTREAM_RECOMMENDED
 
     def _poll_hamlib_cycle(self) -> dict[str, str]:
         replies: dict[str, str] = {}

@@ -1,0 +1,4 @@
+audience = "developer"
+section = "Changed"
+summary = "Resolve RecommendedDistStack, RecommendedModeKeysStack, and layered Recommended acceptance stacks dynamically from the latest ft-891-firmware-study/data/firmware-distributions/<N>.json snapshot at acceptance runtime instead of hardcoding per-distribution patch lists, update operator control journeys for Smart Quick Dial AUTO and sticky Quick Dial, and drop superseded quickdial_fine from data/891flash.toml's recommended list."
+links = ["https://github.com/rwjblue/ft-891-firmware-study/pull/673"]

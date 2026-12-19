@@ -1,8 +1,8 @@
-"""End-user front-panel control journeys on the real 20-patch Distribution 6 stacks.
+"""End-user front-panel control journeys on the latest published distribution stacks.
 
 Exercises multi-turn focus lifecycles, direct overlay transitions, human chord
 timing, front-panel Hybrid Soft Keys + Quick Dial, multi-slot Profiles, live
-CAT FK rebinding without reboot, and the 20-patch Per-Mode (modekeys) stack.
+CAT FK rebinding without reboot, and the frozen Per-Mode (modekeys) stack.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ def _parse_int_cat(reply: str, prefix: str) -> int:
 
 
 class RecommendedOperatorControlJourneys(RecommendedDistStack, RadioTestCase):
-    """Realistic multi-step operator control flows on the 20-patch Recommended stack."""
+    """Realistic multi-step operator control flows on the latest Recommended stack."""
 
     def test_flist_favorite_multi_turn_timeout_and_plain_handback(self) -> None:
         # Operate on 20m CW with plain [A] = SFT (IF shift) focused.
@@ -160,7 +160,7 @@ class RecommendedOperatorControlJourneys(RecommendedDistStack, RadioTestCase):
         )
         self.assert_wdt_healthy()
 
-    def test_front_panel_hybrid_softkeys_band_hopping_and_quickdial_fine(self) -> None:
+    def test_front_panel_hybrid_softkeys_band_hopping_and_quickdial(self) -> None:
         # Start on 40m USB; switch to CW via front-panel MODE SELECT (hold BAND) and bind CW P1 [C] via F-LIST.
         self.assertEqual(self.cat("FA007074000;", wait_ms=150), "")
         self.assertEqual(self.cat("MD02;", wait_ms=200), "")
@@ -196,8 +196,7 @@ class RecommendedOperatorControlJourneys(RecommendedDistStack, RadioTestCase):
         with self.hold("F"):
             self.assert_sub_line("MLT:HF SSB PWR", board="panel")
 
-        # Exercise Quick Dial (ft891_quickdial_fine defaults Menu 14-01 to 10 kHz),
-        # interrupt with Shift MULTI (TOOL:PWR), and verify clean recovery.
+        # Exercise Quick Dial, interrupt with Shift MULTI (TOOL:PWR), and verify clean recovery.
         self.assertEqual(self.cat("FA014200000;", wait_ms=150), "")
         self.assertEqual(self.cat("PC050;", wait_ms=150), "")
         self.tap("MULTI")  # enable Quick Dial
@@ -206,8 +205,21 @@ class RecommendedOperatorControlJourneys(RecommendedDistStack, RadioTestCase):
         self.assertEqual(
             freq_after_qd,
             14210000,
-            "ft891_quickdial_fine default 10 kHz step on Quick Dial",
+            "default Menu 14-01 value (10 kHz) step on Quick Dial",
         )
+        if "smart-quick-dial" in self.resolved_patches:
+            # Smart Quick Dial adds AUTO (EX14016; = 1 kHz on SSB) and stays sticky across Main VFO fine-tuning.
+            self.assertEqual(self.cat("EX14016;", wait_ms=150), "")
+            self.turn_vfo(1, step_ms=50, settle_ms=200)
+            freq_after_vfo = _parse_int_cat(self.cat("FA;"), "FA")
+            self.assertNotEqual(freq_after_vfo, freq_after_qd)
+            self.turn_multi(1, step_ms=50, settle_ms=200)
+            freq_after_qd = _parse_int_cat(self.cat("FA;"), "FA")
+            self.assertEqual(
+                freq_after_qd,
+                ((freq_after_vfo // 1000) + 1) * 1000,
+                "smart-quick-dial AUTO 1 kHz SSB step stays sticky and snaps to 1 kHz grid after Main VFO fine-tuning",
+            )
         # Shift MULTI while Quick Dial is active must adjust TX power (not frequency),
         # and releasing [F] immediately dismisses the Shift MULTI toast.
         with self.hold("F"):
@@ -306,7 +318,7 @@ class RecommendedOperatorControlJourneys(RecommendedDistStack, RadioTestCase):
 
 
 class RecommendedModeKeysJourneys(RecommendedModeKeysStack, RadioTestCase):
-    """End-user front-panel workflow on the real 20-patch Recommended (Per-Mode) stack."""
+    """End-user front-panel workflow on the latest Recommended (Per-Mode) stack."""
 
     def test_modekeys_panel_workflow_persistence_and_live_cat_fk(self) -> None:
         self.assert_on_operating_screen()
