@@ -1,0 +1,4 @@
+audience = "developer"
+section = "Added"
+summary = "Enforce Key Bus 1.0/1.1 acceptance contracts in dual-MCU RadioSim runs (`--assert-contracts --contract key-bus`), covering version-derived routing, modal priority, consumption vs. stock fallback, short-release suppression, ER2-relative preview bounds (including transient restored writes), extended phases 4–5 in modal slots 4–7, consumed-turn APO reset, and KBT1 data protection."
+links = ["https://github.com/rwjblue/ft-891-firmware-study/issues/476"]
