@@ -256,7 +256,39 @@ def run_patch_sim(patch_dir, bindir, sim, gcc_image=None):
     print(f"PASS H8SX sim: patches/{patch_dir.name}/test_sim.s")
 
 
-def main():
+CONTRACT_SUITES: dict[str, frozenset[str]] = {
+    "lifecycle-scratch": frozenset({"lifecycle-bus", "scratch-bus"}),
+}
+
+
+def select_contract_suites(
+    patches: list[str], *, assert_contracts: bool | None
+) -> tuple[str, ...]:
+    """Return H8SX contract suites to run for the given CLI patch selection.
+
+    Contracts run by default (``assert_contracts is None``) for unfiltered runs
+    and for any filtered run touching a suite's provider patch. Passing
+    ``--assert-contracts`` (``True``) fails closed if no suite matches; passing
+    ``--no-assert-contracts`` (``False``) disables contract assertions.
+    """
+    if assert_contracts is False:
+        return ()
+    if not patches:
+        matched = tuple(CONTRACT_SUITES)
+    else:
+        selected = set(patches)
+        matched = tuple(
+            name for name, required in CONTRACT_SUITES.items() if required & selected
+        )
+    if not matched and (assert_contracts is True or not patches):
+        raise RuntimeError(
+            f"--assert-contracts: no contract suite matches selected patches "
+            f"{sorted(set(patches))} (need lifecycle-bus or scratch-bus); unselected != passed"
+        )
+    return matched
+
+
+def main(argv: list[str] | None = None):
     cli = argparse.ArgumentParser(prog="mise -E h8 run test-sim")
     cli.add_argument(
         "--gcc-image", help="local H8 GCC Docker image; otherwise GCC on PATH"
@@ -269,11 +301,12 @@ def main():
     )
     cli.add_argument(
         "--assert-contracts",
-        action="store_true",
-        help="run stock-free observer-backed contract assertions on unmodified provider bytes",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="run stock-free observer-backed contract assertions on unmodified provider bytes (default: enabled)",
     )
     cli.add_argument("patch", nargs="*", help="optional patch names under patches/")
-    args = cli.parse_args()
+    args = cli.parse_args(argv)
 
     bindir = binutils_dir()
     sim = sim_binary(args.study_dir)
@@ -288,31 +321,21 @@ def main():
     if not dirs:
         print("No patches/*/test_sim.s harnesses yet; simulator gate verified.")
 
-    if args.assert_contracts:
-        selected = set(args.patch) if args.patch else {"lifecycle-bus", "scratch-bus"}
-        contract_suites = {
-            "lifecycle-scratch": frozenset({"lifecycle-bus", "scratch-bus"}),
-        }
-        ran_any = False
-        for suite_name, required in contract_suites.items():
-            if required <= selected:
-                metrics = run_lifecycle_scratch_suite(
-                    ROOT, bindir, sim, gcc_image=args.gcc_image
-                )
-                print(
-                    f"PASS H8SX contracts ({suite_name}): "
-                    f"run={metrics['total_insns']}/{metrics['run_insn_ceiling']} insns, "
-                    f"max_cb={metrics['max_callback_insns']}/{metrics['callback_insn_ceiling']} insns, "
-                    f"max_stack={metrics['max_callback_stack_bytes']}/{metrics['callback_stack_ceiling']} B, "
-                    f"events={metrics['events_emitted']}, "
-                    f"host_median_off={metrics['host_median_off_ms']}ms "
-                    f"on={metrics['host_median_on_ms']}ms"
-                )
-                ran_any = True
-        if not ran_any:
-            raise RuntimeError(
-                f"--assert-contracts: no contract suite matches selected patches "
-                f"{sorted(selected)} (need lifecycle-bus + scratch-bus); unselected != passed"
+    for suite_name in select_contract_suites(
+        args.patch, assert_contracts=args.assert_contracts
+    ):
+        if suite_name == "lifecycle-scratch":
+            metrics = run_lifecycle_scratch_suite(
+                ROOT, bindir, sim, gcc_image=args.gcc_image
+            )
+            print(
+                f"PASS H8SX contracts ({suite_name}): "
+                f"run={metrics['total_insns']}/{metrics['run_insn_ceiling']} insns, "
+                f"max_cb={metrics['max_callback_insns']}/{metrics['callback_insn_ceiling']} insns, "
+                f"max_stack={metrics['max_callback_stack_bytes']}/{metrics['callback_stack_ceiling']} B, "
+                f"events={metrics['events_emitted']}, "
+                f"host_median_off={metrics['host_median_off_ms']}ms "
+                f"on={metrics['host_median_on_ms']}ms"
             )
     return 0
 

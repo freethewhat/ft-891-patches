@@ -63,7 +63,6 @@ jobs:
         run: |
           mise -E h8 run verify-patches
           mise -E h8 run test-sim --study-dir "$RUNNER_TEMP/ft-891-firmware-study"
-          mise -E h8 run test-sim --study-dir "$RUNNER_TEMP/ft-891-firmware-study" --assert-contracts lifecycle-bus scratch-bus
 
   acceptance-changes:
     name: Dual-MCU Acceptance Scope (ubuntu-latest)
