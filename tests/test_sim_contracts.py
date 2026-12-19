@@ -544,6 +544,39 @@ class SimContractsUnitTests(unittest.TestCase):
                 probe_observer_support(fake_sim)
             self.assertEqual(ctx.exception.rule, "observer.unsupported")
 
+    def test_simrun_contract_selection_defaults_and_opt_out(self) -> None:
+        from tools.simrun import select_contract_suites
+
+        # Default (assert_contracts=None) runs contracts for unfiltered runs
+        # and for any filtered run touching a provider patch, while allowing
+        # unrelated single-patch runs to pass cleanly.
+        self.assertEqual(
+            select_contract_suites([], assert_contracts=None),
+            ("lifecycle-scratch",),
+        )
+        self.assertEqual(
+            select_contract_suites(["lifecycle-bus"], assert_contracts=None),
+            ("lifecycle-scratch",),
+        )
+        self.assertEqual(
+            select_contract_suites(["key-bus"], assert_contracts=None),
+            (),
+        )
+        # Explicit --assert-contracts fails closed when no suite matches.
+        with self.assertRaises(RuntimeError):
+            select_contract_suites(["key-bus"], assert_contracts=True)
+        # --no-assert-contracts opts out completely.
+        self.assertEqual(
+            select_contract_suites([], assert_contracts=False),
+            (),
+        )
+        self.assertEqual(
+            select_contract_suites(
+                ["lifecycle-bus", "scratch-bus"], assert_contracts=False
+            ),
+            (),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
