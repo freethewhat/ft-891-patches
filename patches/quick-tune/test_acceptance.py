@@ -205,14 +205,17 @@ class QuickTuneAcceptanceTests(RadioTestCase):
                     self.fail("did not return to unlocked RX")
 
     def test_split_keeps_rx_record_and_returns_to_rx_frequency(self):
-        self.cat("FA014200000;MD02;FB014100000;ST1;")
+        for command in ("FA014200000;", "MD02;", "FB014100000;", "ST1;"):
+            self.assertEqual(self.cat(command, wait_ms=150), "", command)
         rx = self.ram(0xFF20CA, 90)
         self.assertNotEqual(rx, self.ram(0xFF2124, 90))
         self.start_quick_tune()
         self.assertTrue(self.dsp().tx_active)
         self.assert_ram(0xFF20CA, rx)
         self.tap("CLAR")
-        self.assertEqual(self.cat("FA;FB;ST;"), "FA014200000;FB014100000;ST1;")
+        self.assertEqual(self.cat("FA;"), "FA014200000;")
+        self.assertEqual(self.cat("FB;"), "FB014100000;")
+        self.assertEqual(self.cat("ST;"), "ST1;")
         self.assert_ram(0xFF20CA, rx)
         # Stock tasks alternate both buffers in SPLIT. Sample when RX is selected.
         self.wait_until(

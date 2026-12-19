@@ -125,7 +125,7 @@ Disassembly of section .place0:
                     audit_ptr_region(ptr, board="main", known_addrs={target - 2})
 
     def test_display_callbacks_must_be_dispatchable(self):
-        for slot in (0x44308, 0x4D000, 0x4D00C):
+        for slot in (0x44308, 0x4430C, 0x4D000, 0x4D00C):
             for target in (0x3FFFE, 0x40001, 0x60000):
                 with (
                     self.subTest(slot=slot, target=target),

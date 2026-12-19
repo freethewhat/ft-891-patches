@@ -1,0 +1,5 @@
+audience = "operator"
+section = "Added"
+summary = "SWR Audio Tone (swr-tone): optional local falling-pitch SWR audio cue (480 Hz at 1.0:1 up to 1040 Hz at 4.0:1+) shared across Quick Tune and SWR Sweep, toggled with [F]+[A>M] in normal RX (default OFF, persisted in 2 B FRAM, 1.5 s Display Bus 0.3 toast, volume follows Menu 05-04 GENERAL BEEP LEVEL even with MONI = OFF). Stops immediately on invalid/stale readings, warnings, cancel, timeout, pause, or competing PTT. MAIN 01-10 only; simulator tested only — dummy-load RF isolation bench check required before on-air use."
+mods = ["swr-tone"]
+links = ["https://github.com/rwjblue/ft-891-patches/issues/130"]

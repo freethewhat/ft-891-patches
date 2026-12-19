@@ -133,6 +133,12 @@ in the client manifest, not as overlapping physical RAM allocations. The
 - [Quick Tune](quick-tune/README.md) replaces **F + A/B** with **MODS → QTUNE**.
   Pressing MULTI once requests a timed CW carrier immediately. There is no
   confirmation screen. Press MULTI again to cancel.
+- [SWR Audio Tone](swr-tone/README.md) adds an optional local falling-pitch SWR
+  audio cue (`480 Hz` at `1.0:1` up to `1040 Hz` at `4.0:1+`) shared across
+  Quick Tune and SWR Sweep. Defaults OFF; hold **`[F]`** + tap **`[A>M]`** in
+  normal RX to toggle (persisted in 2 B FRAM, 1.5 s Display Bus 0.3 toast,
+  volume follows Menu `05-04 GENERAL BEEP LEVEL` even with `MONI = OFF`).
+  **Simulator tested only; dummy-load RF isolation bench check required before on-air use.**
 - [ATAS tuning](atas-tune/README.md) changes motor control and lets you
   select a stop target with **F + V/M**. A virtual antenna cannot validate
   your installation. Follow the [separate bench prerequisites](../README.md#before-a-bench-trial).
@@ -179,7 +185,7 @@ conflict is declared, not that every combination has been tested.
 | [`cat-atas-tune`](cat-atas-tune/patch.toml) · [test](cat-atas-tune/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 180 | 0 | 0 | — | — |
 | [`clar-xit`](clar-xit/patch.toml) · [test](clar-xit/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 616 | 1 | 0 | key-bus | — |
 | [`data-wide-default`](data-wide-default/patch.toml) · [test](data-wide-default/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 0 | 0 | 0 | — | — |
-| [`display-bus`](display-bus/patch.toml) · [test](display-bus/bench-card.md) | `0.2.0` | Simulator tested | MAIN: 78 | 0 | 0 | — | — |
+| [`display-bus`](display-bus/patch.toml) · [test](display-bus/bench-card.md) | `0.3.0` | Simulator tested | MAIN: 78 | 0 | 0 | — | — |
 | [`dual-tx-meter`](dual-tx-meter/patch.toml) · [test](dual-tx-meter/bench-card.md) | `1.0.0` | Radio tested | MAIN: 148, PANEL: 200 | 0 | 0 | — | — |
 | [`dynamic-power`](dynamic-power/patch.toml) · [test](dynamic-power/bench-card.md) | `0.2.1` | Simulator tested | MAIN: 276 | 0 | 0 | function-pages | — |
 | [`function-pages`](function-pages/patch.toml) · [test](function-pages/bench-card.md) | `0.7.1` | Simulator tested | MAIN: 2008 | 8 | 0 | key-bus, lifecycle-bus | — |
@@ -201,6 +207,7 @@ conflict is declared, not that every combination has been tested.
 | [`swr-plot`](swr-plot/patch.toml) · [test](swr-plot/bench-card.md) | `0.1.3` | Simulator tested | MAIN: 782 | 4 | 0 | key-bus, function-pages, lifecycle-bus, scratch-bus, swr-meter, swr-replay | — |
 | [`swr-replay`](swr-replay/patch.toml) · [test](swr-replay/bench-card.md) | `0.3.0` | Simulator tested | PANEL: 1794 | 0 | 0 | — | — |
 | [`swr-sweep`](swr-sweep/patch.toml) · [test](swr-sweep/bench-card.md) | `0.4.3` | Simulator tested | MAIN: 2956 | 52 | 0 | key-bus, function-pages, lifecycle-bus, scratch-bus, swr-meter, swr-replay, tx-bus | — |
+| [`swr-tone`](swr-tone/patch.toml) · [test](swr-tone/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 1504 | 8 | 2 | key-bus, tx-bus, swr-meter, display-bus | — |
 | [`tx-bus`](tx-bus/patch.toml) · [test](tx-bus/bench-card.md) | `0.4.3` | Simulator tested | MAIN: 956 | 6 | 0 | — | — |
 | [`us-60m-vfo`](us-60m-vfo/patch.toml) · [test](us-60m-vfo/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 592 | 0 | 0 | badge-bus | — |
 | [`vfo-dial-steps`](vfo-dial-steps/patch.toml) · [test](vfo-dial-steps/bench-card.md) | `0.1.0` | Simulator tested | MAIN: 720 | 0 | 0 | — | — |
@@ -232,6 +239,7 @@ Zero-based indexes in each [key table](key-bus/README.md).
 | [`softkey-pages`](softkey-pages/patch.toml) | — | — | — | — | 4 | 1 | 3 | — |
 | [`swr-plot`](swr-plot/patch.toml) | — | — | — | — | — | — | — | — |
 | [`swr-sweep`](swr-sweep/patch.toml) | — | — | — | — | — | — | 0 | 1 |
+| [`swr-tone`](swr-tone/patch.toml) | — | — | — | — | 8 | — | — | — |
 | [`voice-memory-repeat`](voice-memory-repeat/patch.toml) | — | — | — | — | — | — | 6 | 3 |
 
 <!-- catalog:end -->
