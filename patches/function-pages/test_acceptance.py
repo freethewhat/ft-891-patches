@@ -228,7 +228,7 @@ class EmptyPages(RadioTestCase):
 
         actual = list(walk())
         self.assert_ram(STATE, bytes(3))
-        self.sim.restore(self._session.boot_snapshot(BASE[:-1])[0])
+        self.restore_baseline(self._session.boot_snapshot(BASE[:-1])[0])
         self.assertEqual(actual, list(walk()))
 
 

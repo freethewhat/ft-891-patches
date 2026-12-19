@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from tools.acceptance import RadioTestCase
+from tools.acceptance_contracts import ContractOverlaySpec
 from tools.patchbuild import Place, Ptr, binutils_dir, link_target, read_spec
 
 
@@ -34,9 +35,20 @@ class SyntheticLease(RadioTestCase):
         "atas-tune",
     )
     patches = (*existing, "scratch-bus")
+    contract_overlays = (
+        ContractOverlaySpec(
+            name="scratch-bus:probe",
+            code_ranges=((0x48800, 0x48A00),),
+            ram_ranges=((0xFF90FC, 0xFF9100),),
+            lifecycle_slot=1,
+            lifecycle_entry=0x48800,
+            max_scratch_bytes=96,
+            symbols=((0x48800, "_probe"),),
+        ),
+    )
 
     @classmethod
-    def stack_snapshot(cls, session):
+    def stack_images(cls, session):
         main, panel = session.build_stack(cls.patches)
         image = bytearray(main)
         root = Path(__file__).resolve().parent
@@ -54,7 +66,12 @@ class SyntheticLease(RadioTestCase):
                 if image[span] != b"\xff" * len(r.data):
                     raise ValueError("test subscriber collision")
                 image[span] = r.data
-        return session.snapshot_images(bytes(image), panel)[0]
+        return bytes(image), panel
+
+    @classmethod
+    def stack_snapshot(cls, session):
+        main, panel = cls.stack_images(session)
+        return session.snapshot_images(main, panel)[0]
 
     def test_existing_ui_and_persistence(self):
         def exercise():
@@ -70,8 +87,7 @@ class SyntheticLease(RadioTestCase):
 
         observed = list(exercise())
         self.assert_ram(0xFF909C, b"\xa5" * 96)
-        self.sim.restore(self._session.boot_snapshot(self.existing)[0])
-        self._session._arm_wdt(self.sim)
+        self.restore_baseline(self._session.boot_snapshot(self.existing)[0])
         self.assertEqual(observed, list(exercise()))
 
     def test_order_timeout_cancel_and_restart(self):

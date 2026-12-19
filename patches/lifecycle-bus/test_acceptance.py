@@ -32,6 +32,5 @@ class EmptyLifecycleBus(RadioTestCase):
 
         observed = list(exercise())
         self.assert_ram(0xFF9090, b"\x01\x00")
-        self.sim.restore(session.boot_snapshot((), ())[0])
-        session._arm_wdt(self.sim)
+        self.restore_baseline(session.boot_snapshot((), ())[0])
         self.assertEqual(observed, list(exercise()))

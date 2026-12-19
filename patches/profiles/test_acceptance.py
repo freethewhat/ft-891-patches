@@ -81,7 +81,7 @@ class ProfilesAcceptanceTests(RadioTestCase):
         self.assert_ram(0xFF901A, b"\0")
         self.assertNotIn("P1:SSB", self.sub_line(board="panel") or "")
         observed = self.lcd(), self.sim.fram_bytes()
-        self.sim.restore(self._session.boot_snapshot(self.patches[:-1])[0])
+        self.restore_baseline(self._session.boot_snapshot(self.patches[:-1])[0])
         self.chord("F", "QMB")
         self.assertEqual((self.lcd(), self.sim.fram_bytes()), observed)
 

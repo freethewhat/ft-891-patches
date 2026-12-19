@@ -1,0 +1,4 @@
+audience = "developer"
+section = "Added"
+summary = "Add dual-MCU runtime contract verification (`tools/acceptance_contracts.py` and `tools/acceptance.py --assert-contracts`) for `lifecycle-bus` and `scratch-bus` on composed images including test-only overlays (`SyntheticLease`), enforcing cold-boot native observation, RAM-clear epoch `INIT` rules, pulse gating, slot ordering, deferred cancellation, register/stack/foreground budgets, scratch lease state/inspection/bounds/revocation/teardown, and explicit named exceptions with offline passing and counterexample unit tests (`tests/test_acceptance_contracts.py`) and CI coverage."
+links = ["https://github.com/rwjblue/ft-891-firmware-study/issues/476"]

@@ -55,7 +55,7 @@ class QuickTuneAcceptanceTests(RadioTestCase):
             return self.lcd(), self.sim.fram_bytes(), self.cat("FA;FB;")
 
         observed = gesture()
-        self.sim.restore(self._session.boot_snapshot(self.patches[:-1])[0])
+        self.restore_baseline(self._session.boot_snapshot(self.patches[:-1])[0])
         self.assertEqual(gesture(), observed)
 
     def test_single_press_starts_before_release_and_does_not_retrigger(self):

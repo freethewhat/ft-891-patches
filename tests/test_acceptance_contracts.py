@@ -1,0 +1,2351 @@
+"""Offline unit tests for dual-MCU lifecycle-bus and scratch-bus acceptance contracts.
+
+Exercises every contract rule in `tools/acceptance_contracts.py` with both a
+passing case and a counterexample that fails for the intended rule, plus
+composed-image verification, named exceptions, and CLI fail-closed behavior.
+"""
+
+from __future__ import annotations
+
+import unittest
+from dataclasses import dataclass
+
+from tools.acceptance_contracts import (
+    FP_KEY_FLAGS_ADDR,
+    FP_POPUP_FLAGS_ADDR,
+    LC_RAM_START,
+    MAIN_RAM_CLEAR_START,
+    OBSERVER_ABI_VERSION,
+    AcceptanceContractMonitor,
+    ActorPlan,
+    ComposedContractPlan,
+    ContractException,
+    ContractOverlaySpec,
+    build_composed_contract_plan,
+    create_observed_sim,
+    default_contract_exceptions,
+    parse_assert_contracts,
+    verify_radiosim_observer_support,
+)
+from tools.patchbuild import Region
+from tools.sim_contracts import (
+    DIAL_MOTION_FLAGS,
+    HOOK_ADDR,
+    HOOK_CONT_ADDR,
+    LC_CANCEL_ENTRY,
+    LC_HANDLERS_BASE,
+    SB_ACQUIRE_ENTRY,
+    SB_CONFIRM_ENTRY,
+    SB_FINISH_ENTRY,
+    SB_HEADER_START,
+    SB_INSPECT_ENTRY,
+    SB_PAYLOAD_START,
+    SCHED_STUB_ADDR,
+    ContractFailure,
+)
+
+# Synthetic code addresses matching real provider/overlay layout
+LC_CODE_START = 0x048220
+LC_SCHED_ENTRY = 0x04822C
+LC_DISPATCH_PC = 0x048288
+LC_CODE_END = 0x0482BE
+
+SB_CODE_START = 0x048400
+SB_LC_ENTRY = 0x048410
+SB_CODE_END = 0x048542
+
+PROBE_ENTRY = 0x048800
+PROBE_END = 0x048A00
+PROBE_RAM_START = 0xFF90FC
+PROBE_RAM_END = 0xFF9100
+
+FP_ENTRY = 0x049020
+FP_END = 0x049742
+FP_EVENT_ENTRY = 0x049080
+FP_RAM_START = 0xFF9050
+FP_RAM_END = 0xFF9054
+
+POST_ER = (1, 2, 3, 4, 5, 6, 7)
+POST_CCR = 0x04
+INIT_SP = 0x00FFC000
+
+
+@dataclass(frozen=True)
+class FakeObsEvent:
+    seq: int
+    sim_ms: int
+    epoch: int
+    board: str
+    kind: str
+    insn: int
+    fg_insn: int
+    pc: int
+    addr: int
+    value: int = 0
+    old_value: int = 0
+    initiator_pc: int = 0
+    tx_id: int = 0
+    er: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0, INIT_SP)
+    ccr: int = 0
+    exr: int = 7
+    width: int = 0
+    irq_depth: int = 0
+    aux: int = 0
+    flags: int = 0
+
+    @property
+    def sp(self) -> int:
+        return self.er[7]
+
+
+class _StreamBuilder:
+    """Helper to emit realistic chronological H8SX/FRAM ObsEvent streams."""
+
+    def __init__(self, *, epoch: int = 1) -> None:
+        self.seq = 0
+        self.sim_ms = 10
+        self.epoch = epoch
+        self.insn = 100
+        self.fg_insn = 100
+        self.events: list[FakeObsEvent] = []
+
+    def emit(
+        self,
+        kind: str,
+        *,
+        pc: int,
+        addr: int = 0,
+        value: int = 0,
+        width: int = 0,
+        er: tuple[int, ...] | None = None,
+        sp: int = INIT_SP,
+        ccr: int = 0,
+        irq_depth: int = 0,
+        board: str = "main",
+        initiator_pc: int = 0,
+        fg_delta: int = 1,
+        insn_delta: int | None = None,
+    ) -> None:
+        self.fg_insn += fg_delta
+        self.insn += fg_delta if insn_delta is None else insn_delta
+        if er is None:
+            regs = (0, 0, 0, 0, 0x44, 0x55, 0x66, sp)
+        elif len(er) == 7:
+            regs = (*er, sp)
+        else:
+            regs = er
+        self.events.append(
+            FakeObsEvent(
+                seq=self.seq,
+                sim_ms=self.sim_ms,
+                epoch=self.epoch,
+                board=board,
+                kind=kind,
+                insn=self.insn,
+                fg_insn=self.fg_insn,
+                pc=pc,
+                addr=addr,
+                value=value,
+                initiator_pc=initiator_pc,
+                er=regs,
+                ccr=ccr,
+                width=width,
+                irq_depth=irq_depth,
+            )
+        )
+        self.seq += 1
+
+    def wrapper_enter_and_stock_sched(
+        self,
+        *,
+        stock_fg_insns: int = 5000,
+        pulse_val: int = 1,
+        write_init: bool = False,
+    ) -> None:
+        self.emit(
+            "call",
+            pc=HOOK_ADDR,
+            addr=LC_SCHED_ENTRY,
+            value=HOOK_CONT_ADDR,
+            sp=INIT_SP - 4,
+            er=POST_ER,
+        )
+        self.emit(
+            "call",
+            pc=LC_SCHED_ENTRY,
+            addr=SCHED_STUB_ADDR,
+            value=LC_SCHED_ENTRY + 4,
+            sp=INIT_SP - 8,
+            er=POST_ER,
+        )
+        self.emit(
+            "return",
+            pc=SCHED_STUB_ADDR + 0x20,
+            addr=LC_SCHED_ENTRY + 4,
+            sp=INIT_SP - 4,
+            er=POST_ER,
+            ccr=POST_CCR,
+            fg_delta=stock_fg_insns,
+        )
+        if write_init:
+            self.emit(
+                "data_write",
+                pc=LC_SCHED_ENTRY + 0x18,
+                addr=LC_RAM_START,
+                value=1,
+                width=1,
+                sp=INIT_SP - 34,
+            )
+        self.emit(
+            "data_read",
+            pc=LC_SCHED_ENTRY + 0x38,
+            addr=DIAL_MOTION_FLAGS,
+            value=pulse_val,
+            width=1,
+            sp=INIT_SP - 34,
+        )
+
+    def wrapper_exit(
+        self,
+        *,
+        er: tuple[int, ...] = POST_ER,
+        ccr: int = POST_CCR,
+        sp: int = INIT_SP,
+    ) -> None:
+        self.emit(
+            "return",
+            pc=LC_SCHED_ENTRY + 0x58,
+            addr=HOOK_CONT_ADDR,
+            sp=sp,
+            er=er,
+            ccr=ccr,
+        )
+
+    def call_sub(
+        self,
+        entry: int,
+        *,
+        lc_event: int,
+        lc_reason: int = 0,
+        sp: int = INIT_SP - 42,
+        er4_6: tuple[int, int, int] = (0x44, 0x55, 0x66),
+        ret_pc: int = LC_DISPATCH_PC + 4,
+    ) -> None:
+        r0 = (lc_reason << 8) | (lc_event & 0xFF)
+        self.emit(
+            "call",
+            pc=LC_DISPATCH_PC,
+            addr=entry,
+            value=ret_pc,
+            sp=sp,
+            er=(r0, 0, 0, 0, er4_6[0], er4_6[1], er4_6[2]),
+        )
+
+    def ret_sub(
+        self,
+        pc: int,
+        *,
+        ret_pc: int = LC_DISPATCH_PC + 4,
+        sp: int = INIT_SP - 38,
+        er4_6: tuple[int, int, int] = (0x44, 0x55, 0x66),
+        fg_delta: int = 5,
+        insn_delta: int | None = None,
+    ) -> None:
+        self.emit(
+            "return",
+            pc=pc,
+            addr=ret_pc,
+            sp=sp,
+            er=(0, 0, 0, 0, er4_6[0], er4_6[1], er4_6[2]),
+            fg_delta=fg_delta,
+            insn_delta=insn_delta,
+        )
+
+    def lc_cancel(
+        self,
+        caller_pc: int,
+        *,
+        reason: int,
+        sp: int = INIT_SP - 46,
+        ret_er: tuple[int, ...] | None = None,
+    ) -> None:
+        ret_pc = caller_pc + 4
+        self.emit(
+            "call",
+            pc=caller_pc,
+            addr=LC_CANCEL_ENTRY,
+            value=ret_pc,
+            sp=sp,
+            er=(reason, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        # Only R0H (bits 8..15) and CCR are scratch; R0L and ER1..ER6 must be preserved!
+        regs = (
+            ret_er
+            if ret_er is not None
+            else (0xAA00 | (reason & 0xFF), 0, 0, 0, 0x44, 0x55, 0x66)
+        )
+        self.emit(
+            "return",
+            pc=LC_CANCEL_ENTRY + 10,
+            addr=ret_pc,
+            sp=sp + 4,
+            er=regs,
+        )
+
+    def sb_acquire(
+        self,
+        caller_pc: int,
+        *,
+        owner: int,
+        size: int,
+        ttl: int,
+        ret_token: int,
+        sp: int = INIT_SP - 46,
+    ) -> None:
+        ret_pc = caller_pc + 4
+        self.emit(
+            "call",
+            pc=caller_pc,
+            addr=SB_ACQUIRE_ENTRY,
+            value=ret_pc,
+            sp=sp,
+            er=(owner, size, ttl, 0, 0x44, 0x55, 0x66),
+        )
+        if ret_token != 0:
+            # Provider wipes header + all 96B payload (24 x 4-byte zero writes)
+            self.emit(
+                "data_write",
+                pc=SB_CODE_START + 0x60,
+                addr=SB_HEADER_START,
+                value=ret_token,
+                width=4,
+                sp=sp,
+            )
+            for off in range(0, 96, 4):
+                self.emit(
+                    "data_write",
+                    pc=SB_CODE_START + 0x70,
+                    addr=SB_PAYLOAD_START + off,
+                    value=0,
+                    width=4,
+                    sp=sp,
+                )
+        self.emit(
+            "return",
+            pc=SB_CODE_START + 0x90,
+            addr=ret_pc,
+            sp=sp + 4,
+            er=(ret_token, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+
+    def sb_inspect(
+        self,
+        caller_pc: int,
+        *,
+        token: int,
+        ret_phase: int,
+        ret_ptr: int,
+        ret_reason: int,
+        sp: int = INIT_SP - 46,
+    ) -> None:
+        ret_pc = caller_pc + 4
+        self.emit(
+            "call",
+            pc=caller_pc,
+            addr=SB_INSPECT_ENTRY,
+            value=ret_pc,
+            sp=sp,
+            er=(token, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        self.emit(
+            "return",
+            pc=SB_CODE_START + 0xB0,
+            addr=ret_pc,
+            sp=sp + 4,
+            er=(ret_phase, ret_ptr, ret_reason, 0, 0x44, 0x55, 0x66),
+        )
+
+    def sb_finish(
+        self,
+        caller_pc: int,
+        *,
+        token: int,
+        reason: int,
+        ret_ok: int,
+        sp: int = INIT_SP - 46,
+    ) -> None:
+        ret_pc = caller_pc + 4
+        self.emit(
+            "call",
+            pc=caller_pc,
+            addr=SB_FINISH_ENTRY,
+            value=ret_pc,
+            sp=sp,
+            er=(token, reason, 0, 0, 0x44, 0x55, 0x66),
+        )
+        self.emit(
+            "return",
+            pc=SB_CODE_START + 0xD0,
+            addr=ret_pc,
+            sp=sp + 4,
+            er=(ret_ok, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+
+    def sb_confirm(
+        self,
+        caller_pc: int,
+        *,
+        token: int,
+        ret_ok: int,
+        sp: int = INIT_SP - 46,
+    ) -> None:
+        ret_pc = caller_pc + 4
+        self.emit(
+            "call",
+            pc=caller_pc,
+            addr=SB_CONFIRM_ENTRY,
+            value=ret_pc,
+            sp=sp,
+            er=(token, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        self.emit(
+            "return",
+            pc=SB_CODE_START + 0xF0,
+            addr=ret_pc,
+            sp=sp + 4,
+            er=(ret_ok, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+
+
+def _make_plan(
+    *,
+    include_fp: bool = True,
+    probe_max_scratch: int = 8,
+    max_callback_fg_insns: int = 2048,
+    max_callback_stack_bytes: int = 128,
+) -> ComposedContractPlan:
+    actors = {
+        "lifecycle-bus": ActorPlan(
+            name="lifecycle-bus",
+            code_ranges=((LC_CODE_START, LC_CODE_END),),
+            ram_ranges=((0xFF9090, 0xFF9092),),
+            fram_ranges=(),
+            is_provider=True,
+            symbols=(
+                (LC_CANCEL_ENTRY, "_lc_cancel"),
+                (LC_SCHED_ENTRY, "_lc_scheduler"),
+            ),
+        ),
+        "scratch-bus": ActorPlan(
+            name="scratch-bus",
+            code_ranges=((SB_CODE_START, SB_CODE_END),),
+            ram_ranges=((0xFF9094, 0xFF90FC),),
+            fram_ranges=(),
+            lifecycle_slot=0,
+            lifecycle_entry=SB_LC_ENTRY,
+            is_provider=True,
+            symbols=((SB_ACQUIRE_ENTRY, "_sb_acquire"), (SB_LC_ENTRY, "_sb_lifecycle")),
+        ),
+        "probe": ActorPlan(
+            name="probe",
+            code_ranges=((PROBE_ENTRY, PROBE_END),),
+            ram_ranges=((PROBE_RAM_START, PROBE_RAM_END),),
+            fram_ranges=(),
+            lifecycle_slot=1,
+            lifecycle_entry=PROBE_ENTRY,
+            max_scratch_bytes=probe_max_scratch,
+            is_provider=False,
+            symbols=((PROBE_ENTRY, "_probe"),),
+        ),
+    }
+    slots = {0: (SB_LC_ENTRY, "scratch-bus"), 1: (PROBE_ENTRY, "probe")}
+    if include_fp:
+        actors["function-pages"] = ActorPlan(
+            name="function-pages",
+            code_ranges=((FP_ENTRY, FP_END),),
+            ram_ranges=((FP_RAM_START, FP_RAM_END), (0xFF8F90, 0xFF8F94)),
+            fram_ranges=(),
+            lifecycle_slot=2,
+            lifecycle_entry=FP_EVENT_ENTRY,
+            max_scratch_bytes=0,
+            is_provider=False,
+            symbols=((FP_EVENT_ENTRY, "_fp_event"),),
+        )
+        slots[2] = (FP_EVENT_ENTRY, "function-pages")
+    return ComposedContractPlan(
+        scenario="test_scenario",
+        contracts=("lifecycle-bus", "scratch-bus"),
+        main_sha256="0" * 64,
+        panel_sha256="0" * 64,
+        actors=actors,
+        lifecycle_slots=slots,
+        exceptions=tuple(default_contract_exceptions(has_function_pages=include_fp)),
+        max_callback_fg_insns=max_callback_fg_insns,
+        max_callback_stack_bytes=max_callback_stack_bytes,
+    )
+
+
+class AcceptanceContractsTests(unittest.TestCase):
+    # ------------------------------------------------------------------
+    # Lifecycle rules (passing + counterexamples)
+    # ------------------------------------------------------------------
+
+    def test_lifecycle_happy_path_and_stock_accounting(self) -> None:
+        """INIT once per epoch, ascending slots, stock scheduler excluded from budget, power-cycle epoch 2."""
+        plan = _make_plan(max_callback_fg_insns=100)
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder(epoch=1)
+
+        # Cold-boot main_ram_clear zeroes lifecycle/scratch RAM
+        b.emit(
+            "data_write",
+            pc=MAIN_RAM_CLEAR_START + 0x20,
+            addr=LC_RAM_START,
+            value=0,
+            width=4,
+        )
+        # Pass 1: INIT (stock scheduler runs 5000 insns, excluded from wrapper/callback budgets!)
+        b.wrapper_enter_and_stock_sched(
+            stock_fg_insns=5000, pulse_val=0, write_init=True
+        )
+        for entry, end_pc in (
+            (SB_LC_ENTRY, SB_LC_ENTRY + 0x10),
+            (PROBE_ENTRY, PROBE_ENTRY + 0x10),
+            (FP_EVENT_ENTRY, FP_EVENT_ENTRY + 0x10),
+        ):
+            b.call_sub(entry, lc_event=0)
+            b.ret_sub(end_pc, fg_delta=12)
+        b.wrapper_exit()
+
+        # Pass 2: TICK with pulse=1
+        b.wrapper_enter_and_stock_sched(stock_fg_insns=4000, pulse_val=1)
+        for entry, end_pc in (
+            (SB_LC_ENTRY, SB_LC_ENTRY + 0x10),
+            (PROBE_ENTRY, PROBE_ENTRY + 0x10),
+            (FP_EVENT_ENTRY, FP_EVENT_ENTRY + 0x10),
+        ):
+            b.call_sub(entry, lc_event=1)
+            b.ret_sub(end_pc, fg_delta=8)
+        b.wrapper_exit()
+
+        # Epoch 2 (power_cycle): fresh INIT allowed once in new epoch!
+        b.epoch = 2
+        b.wrapper_enter_and_stock_sched(
+            stock_fg_insns=3000, pulse_val=0, write_init=True
+        )
+        for entry, end_pc in (
+            (SB_LC_ENTRY, SB_LC_ENTRY + 0x10),
+            (PROBE_ENTRY, PROBE_ENTRY + 0x10),
+            (FP_EVENT_ENTRY, FP_EVENT_ENTRY + 0x10),
+        ):
+            b.call_sub(entry, lc_event=0)
+            b.ret_sub(end_pc, fg_delta=6)
+        b.wrapper_exit()
+
+        mon.feed_all(b.events)
+        stats = mon.finalize()
+        self.assertEqual(stats.lifecycle_passes, 3)
+        self.assertEqual(stats.lifecycle_inits, 2)
+        self.assertEqual(stats.lifecycle_ticks, 1)
+        self.assertEqual(stats.epochs_seen, 2)
+        self.assertLessEqual(stats.max_callback_fg_insns, 20)
+
+    def test_lifecycle_duplicate_init_in_same_epoch_fails(self) -> None:
+        plan = _make_plan(include_fp=False)
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.ret_sub(PROBE_ENTRY + 0x10)
+        b.wrapper_exit()
+        # Second INIT without RAM clear or epoch reset MUST fail!
+        b.wrapper_enter_and_stock_sched(write_init=False, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.init_once_per_epoch")
+
+    def test_lifecycle_pulse_gating(self) -> None:
+        plan = _make_plan(include_fp=False)
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.ret_sub(PROBE_ENTRY + 0x10)
+        b.wrapper_exit()
+        # TICK dispatched when dial_motion_flags bit 0 == 0 MUST fail!
+        b.wrapper_enter_and_stock_sched(pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=1)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.pulse_gating")
+
+    def test_lifecycle_slot_order_counterexample(self) -> None:
+        plan = _make_plan()
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True)
+        b.call_sub(PROBE_ENTRY, lc_event=0)  # slot 1 before slot 0!
+        b.ret_sub(PROBE_ENTRY + 0x10)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)  # slot 0 after slot 1 -> fail!
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.slot_order")
+
+    def test_lifecycle_first_pending_reason_and_deferred_cancel(self) -> None:
+        """First nonzero reason wins; cancel during CANCEL/CLEANUP defers to next pass."""
+        plan = _make_plan(include_fp=False)
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        # Pass 1: INIT; probe queues reason 7 then reason 9 (7 must win!)
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.lc_cancel(PROBE_ENTRY + 0x20, reason=7)
+        b.lc_cancel(PROBE_ENTRY + 0x28, reason=9)
+        b.ret_sub(PROBE_ENTRY + 0x30)
+        b.wrapper_exit()
+
+        # Pass 2: CANCEL(7) -> probe queues deferred reason 11 during CANCEL -> CLEANUP(7)
+        b.wrapper_enter_and_stock_sched(pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=2, lc_reason=7)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=2, lc_reason=7)
+        b.lc_cancel(PROBE_ENTRY + 0x40, reason=11)
+        b.ret_sub(PROBE_ENTRY + 0x50)
+        b.call_sub(SB_LC_ENTRY, lc_event=3, lc_reason=7)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=3, lc_reason=7)
+        b.ret_sub(PROBE_ENTRY + 0x50)
+        b.wrapper_exit()
+
+        # Pass 3: deferred reason 11 delivered now to all installed slots!
+        b.wrapper_enter_and_stock_sched(pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=2, lc_reason=11)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=2, lc_reason=11)
+        b.ret_sub(PROBE_ENTRY + 0x50)
+        b.call_sub(SB_LC_ENTRY, lc_event=3, lc_reason=11)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=3, lc_reason=11)
+        b.ret_sub(PROBE_ENTRY + 0x50)
+        b.wrapper_exit()
+
+        mon.feed_all(b.events)
+        stats = mon.finalize()
+        self.assertEqual(stats.lifecycle_cancels, 2)
+        self.assertEqual(stats.lifecycle_cleanups, 2)
+
+        # Counterexample: delivering second reason 9 instead of first reason 7 MUST fail!
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        bb.call_sub(SB_LC_ENTRY, lc_event=0)
+        bb.ret_sub(SB_LC_ENTRY + 0x10)
+        bb.call_sub(PROBE_ENTRY, lc_event=0)
+        bb.lc_cancel(PROBE_ENTRY + 0x20, reason=7)
+        bb.ret_sub(PROBE_ENTRY + 0x30)
+        bb.wrapper_exit()
+        bb.wrapper_enter_and_stock_sched(pulse_val=0)
+        bb.call_sub(SB_LC_ENTRY, lc_event=2, lc_reason=9)  # wrong reason!
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.first_pending_reason")
+
+        # Counterexample: correct reason 7 on slot 0, corrupted reason 9 on slot 1 MUST fail!
+        mon_bad2 = AcceptanceContractMonitor(plan)
+        bb2 = _StreamBuilder()
+        bb2.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        bb2.call_sub(SB_LC_ENTRY, lc_event=0)
+        bb2.ret_sub(SB_LC_ENTRY + 0x10)
+        bb2.call_sub(PROBE_ENTRY, lc_event=0)
+        bb2.lc_cancel(PROBE_ENTRY + 0x20, reason=7)
+        bb2.ret_sub(PROBE_ENTRY + 0x30)
+        bb2.wrapper_exit()
+        bb2.wrapper_enter_and_stock_sched(pulse_val=0)
+        bb2.call_sub(SB_LC_ENTRY, lc_event=2, lc_reason=7)
+        bb2.ret_sub(SB_LC_ENTRY + 0x10)
+        bb2.call_sub(
+            PROBE_ENTRY, lc_event=2, lc_reason=9
+        )  # corrupted reason on slot 1!
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad2.feed_all(bb2.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.first_pending_reason")
+
+        # Counterexample: TICK before CANCEL/CLEANUP when both pulse and pending cancel are due MUST fail!
+        mon_bad3 = AcceptanceContractMonitor(plan)
+        bb3 = _StreamBuilder()
+        bb3.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        bb3.call_sub(SB_LC_ENTRY, lc_event=0)
+        bb3.ret_sub(SB_LC_ENTRY + 0x10)
+        bb3.call_sub(PROBE_ENTRY, lc_event=0)
+        bb3.lc_cancel(PROBE_ENTRY + 0x20, reason=7)
+        bb3.ret_sub(PROBE_ENTRY + 0x30)
+        bb3.wrapper_exit()
+        bb3.wrapper_enter_and_stock_sched(pulse_val=1)
+        bb3.call_sub(SB_LC_ENTRY, lc_event=1)
+        bb3.ret_sub(SB_LC_ENTRY + 0x10)
+        bb3.call_sub(PROBE_ENTRY, lc_event=1)
+        bb3.ret_sub(PROBE_ENTRY + 0x10)
+        bb3.call_sub(
+            SB_LC_ENTRY, lc_event=2, lc_reason=7
+        )  # CANCEL after TICK -> out of order!
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad3.feed_all(bb3.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.slot_order")
+
+        # Counterexample: _lc_cancel clobbering R0L or ER1 MUST fail lifecycle.abi_regs!
+        mon_bad4 = AcceptanceContractMonitor(plan)
+        bb4 = _StreamBuilder()
+        bb4.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        bb4.call_sub(SB_LC_ENTRY, lc_event=0)
+        bb4.ret_sub(SB_LC_ENTRY + 0x10)
+        bb4.call_sub(PROBE_ENTRY, lc_event=0)
+        bb4.lc_cancel(
+            PROBE_ENTRY + 0x20,
+            reason=7,
+            ret_er=(7, 0xDEAD, 0, 0, 0x44, 0x55, 0x66),  # clobbered ER1!
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad4.feed_all(bb4.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.abi_regs")
+
+    def test_lifecycle_no_recursion_abi_regs_and_budgets(self) -> None:
+        # 1) Recursion counterexample
+        plan = _make_plan(max_callback_fg_insns=50, max_callback_stack_bytes=32)
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True)
+        b.emit(
+            "call",
+            pc=PROBE_ENTRY,
+            addr=LC_SCHED_ENTRY,
+            value=PROBE_ENTRY + 4,
+            sp=INIT_SP - 46,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.no_recursion")
+
+        # 2) Callee-saved ER4 clobber counterexample
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True)
+        b.call_sub(PROBE_ENTRY, lc_event=0, er4_6=(0x44, 0x55, 0x66))
+        b.ret_sub(PROBE_ENTRY + 0x10, er4_6=(0x99, 0x55, 0x66))
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.abi_regs")
+
+        # 3) Post-stock wrapper CCR clobber counterexample
+        mon = AcceptanceContractMonitor(_make_plan(include_fp=False))
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.ret_sub(PROBE_ENTRY + 0x10)
+        b.wrapper_exit(ccr=0xFF)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.abi_regs")
+
+        # 4) Runaway foreground handler counterexample (budget=50, ran 80 fg_insns)
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.ret_sub(PROBE_ENTRY + 0x10, fg_delta=80)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.budget")
+
+        # 5) Stack high-water overrun (including IRQ push inside callback!)
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True)
+        b.call_sub(PROBE_ENTRY, lc_event=0, sp=INIT_SP - 42)
+        b.emit(
+            "irq",
+            pc=PROBE_ENTRY + 4,
+            addr=0x001000,
+            sp=INIT_SP - 80,  # 42B > 32B callback stack limit!
+            irq_depth=1,
+            fg_delta=0,
+            insn_delta=10,
+        )
+        b.emit(
+            "rte",
+            pc=0x001020,
+            addr=PROBE_ENTRY + 4,
+            sp=INIT_SP - 42,
+            irq_depth=0,
+            fg_delta=0,
+            insn_delta=10,
+        )
+        b.ret_sub(PROBE_ENTRY + 0x10, fg_delta=5)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "stack.overrun")
+
+        # 6) ISR calling foreground-only _lc_cancel counterexample
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.emit(
+            "call",
+            pc=0x001010,
+            addr=LC_CANCEL_ENTRY,
+            value=0x001014,
+            sp=INIT_SP - 8,
+            irq_depth=1,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.isr_forbidden")
+
+        # 7) Wrapper omitting stock scheduler call MUST fail with lifecycle.stock_scheduler
+        mon = AcceptanceContractMonitor(_make_plan(include_fp=False))
+        b = _StreamBuilder()
+        b.emit(
+            "call",
+            pc=HOOK_ADDR,
+            addr=LC_SCHED_ENTRY,
+            value=HOOK_CONT_ADDR,
+            sp=INIT_SP - 4,
+            er=POST_ER,
+        )
+        b.wrapper_exit()
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.stock_scheduler")
+
+        # 7b) External call to _lc_scheduler from excluded path (e.g. early boot / update loop) MUST fail!
+        mon = AcceptanceContractMonitor(_make_plan(include_fp=False))
+        b = _StreamBuilder()
+        b.emit(
+            "call",
+            pc=0x010000,
+            addr=LC_SCHED_ENTRY,
+            value=0x010004,
+            sp=INIT_SP - 4,
+            er=POST_ER,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.excluded_path")
+
+        # 8) Wrapper dispatching subscribers BEFORE stock scheduler MUST fail with lifecycle.stock_scheduler
+        mon = AcceptanceContractMonitor(_make_plan(include_fp=False))
+        b = _StreamBuilder()
+        b.emit(
+            "call",
+            pc=HOOK_ADDR,
+            addr=LC_SCHED_ENTRY,
+            value=HOOK_CONT_ADDR,
+            sp=INIT_SP - 4,
+            er=POST_ER,
+        )
+        b.call_sub(SB_LC_ENTRY, lc_event=0)  # dispatched before stock scheduler!
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.stock_scheduler")
+
+        # 8b) Wrapper calling stock scheduler twice MUST fail with lifecycle.stock_scheduler
+        mon = AcceptanceContractMonitor(_make_plan(include_fp=False))
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.emit(
+            "call",
+            pc=LC_SCHED_ENTRY,
+            addr=SCHED_STUB_ADDR,
+            value=LC_SCHED_ENTRY + 4,
+            sp=INIT_SP - 8,
+            er=POST_ER,
+        )
+        b.emit(
+            "return",
+            pc=SCHED_STUB_ADDR + 0x20,
+            addr=LC_SCHED_ENTRY + 4,
+            sp=INIT_SP - 4,
+            er=POST_ER,
+            ccr=POST_CCR,
+        )
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.ret_sub(PROBE_ENTRY + 0x10)
+        b.wrapper_exit()
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.stock_scheduler")
+
+        # 9) Wrapper own instruction work exceeding max_wrapper_fg_insns MUST fail with lifecycle.budget
+        mon = AcceptanceContractMonitor(_make_plan(include_fp=False))
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.ret_sub(PROBE_ENTRY + 0x10)
+        b.emit(
+            "return",
+            pc=LC_SCHED_ENTRY + 0x58,
+            addr=HOOK_CONT_ADDR,
+            sp=INIT_SP,
+            er=POST_ER,
+            ccr=POST_CCR,
+            fg_delta=5000,  # exceeds default 512 wrapper own fg_insns limit!
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.budget")
+
+        # 10) Skipping installed slots on INIT pass MUST fail with lifecycle.slot_order
+        mon = AcceptanceContractMonitor(_make_plan(include_fp=False))
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)  # skipped slot 1 (probe)!
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.wrapper_exit()
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.slot_order")
+
+        # 11) Skipping all installed slots when lc_initialized=1 written MUST fail with lifecycle.slot_order
+        mon = AcceptanceContractMonitor(_make_plan(include_fp=False))
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.wrapper_exit()
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "lifecycle.slot_order")
+
+    # ------------------------------------------------------------------
+    # Scratch-bus rules (passing + counterexamples)
+    # ------------------------------------------------------------------
+
+    def test_scratch_full_lifecycle_contention_timeout_and_bounds(self) -> None:
+        """Acquire, contention deny, inspect+access inside [0,4), stale token deny, timeout->CLEANUP, confirm."""
+        plan = _make_plan(include_fp=False, probe_max_scratch=8)
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+
+        # Pass 1: INIT -> scratch-bus sets FREE, probe acquires (owner=1, size=4, ttl=1) -> 0x101
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.sb_acquire(PROBE_ENTRY + 0x10, owner=1, size=4, ttl=1, ret_token=0x101)
+        # Contention while ACTIVE -> must return 0!
+        b.sb_acquire(PROBE_ENTRY + 0x20, owner=2, size=4, ttl=5, ret_token=0)
+        # Inspect valid token -> ACTIVE, ptr=0xFF909C, reason=0
+        b.sb_inspect(
+            PROBE_ENTRY + 0x30,
+            token=0x101,
+            ret_phase=2,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=0,
+        )
+        # Authorized write + read within [0, 4)
+        b.emit(
+            "data_write",
+            pc=PROBE_ENTRY + 0x38,
+            addr=SB_PAYLOAD_START + 3,
+            value=0xA5,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        b.emit(
+            "data_read",
+            pc=PROBE_ENTRY + 0x3C,
+            addr=SB_PAYLOAD_START,
+            value=0xA5,
+            width=4,
+            sp=INIT_SP - 42,
+        )
+        b.ret_sub(PROBE_ENTRY + 0x40)
+        b.wrapper_exit()
+
+        # Pass 2: TICK -> TTL 1->0 enters CLEANUP (reason 255), NEVER auto-releases!
+        b.wrapper_enter_and_stock_sched(pulse_val=1)
+        b.call_sub(SB_LC_ENTRY, lc_event=1)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=1)
+        # Stale token 0x001 rejected
+        b.sb_inspect(
+            PROBE_ENTRY + 0x44, token=0x001, ret_phase=0, ret_ptr=0, ret_reason=0
+        )
+        # Valid token 0x101 sees CLEANUP (3) + reason 255
+        b.sb_inspect(
+            PROBE_ENTRY + 0x48,
+            token=0x101,
+            ret_phase=3,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=255,
+        )
+        # Zero-clearing teardown within [0, 4) is allowed in CLEANUP
+        b.emit(
+            "data_write",
+            pc=PROBE_ENTRY + 0x4C,
+            addr=SB_PAYLOAD_START,
+            value=0,
+            width=4,
+            sp=INIT_SP - 42,
+        )
+        # Confirm transitions CLEANUP -> FREE (1)
+        b.sb_confirm(PROBE_ENTRY + 0x50, token=0x101, ret_ok=1)
+        b.ret_sub(PROBE_ENTRY + 0x58)
+        b.wrapper_exit()
+
+        mon.feed_all(b.events)
+        stats = mon.finalize()
+        self.assertEqual(stats.scratch_acquires, 2)
+        self.assertEqual(stats.scratch_inspects, 3)
+        self.assertEqual(stats.scratch_confirms, 1)
+
+        # Selecting ONLY lifecycle-bus contract on a stack that installs scratch-bus must
+        # still permit legitimate scratch-bus API calls & payload writes without unexpected_call!
+        lc_only_plan = ComposedContractPlan(
+            scenario=plan.scenario,
+            contracts=("lifecycle-bus",),
+            main_sha256=plan.main_sha256,
+            panel_sha256=plan.panel_sha256,
+            actors=plan.actors,
+            lifecycle_slots=plan.lifecycle_slots,
+            exceptions=plan.exceptions,
+        )
+        lc_only_mon = AcceptanceContractMonitor(lc_only_plan)
+        lc_only_mon.feed_all(b.events)
+        lc_only_mon.finalize()
+
+    def test_scratch_counterexamples_bounds_inspect_revoke_header_teardown(
+        self,
+    ) -> None:
+        def _boot_with_grant(
+            *, inspect: bool = True
+        ) -> tuple[AcceptanceContractMonitor, _StreamBuilder]:
+            plan = _make_plan(probe_max_scratch=8)
+            mon = AcceptanceContractMonitor(plan)
+            b = _StreamBuilder()
+            b.wrapper_enter_and_stock_sched(write_init=True)
+            b.call_sub(SB_LC_ENTRY, lc_event=0)
+            b.ret_sub(SB_LC_ENTRY + 0x10)
+            b.call_sub(PROBE_ENTRY, lc_event=0)
+            b.sb_acquire(PROBE_ENTRY + 0x10, owner=1, size=4, ttl=5, ret_token=0x101)
+            if inspect:
+                b.sb_inspect(
+                    PROBE_ENTRY + 0x20,
+                    token=0x101,
+                    ret_phase=2,
+                    ret_ptr=SB_PAYLOAD_START,
+                    ret_reason=0,
+                )
+            return mon, b
+
+        # 1) Write without inspect in current callback -> scratch.inspect_required
+        mon, b = _boot_with_grant(inspect=False)
+        b.emit(
+            "data_write",
+            pc=PROBE_ENTRY + 0x30,
+            addr=SB_PAYLOAD_START,
+            value=1,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "scratch.inspect_required")
+
+        # 2) Restored transient OOB write at payload+4 -> scratch.bounds
+        mon, b = _boot_with_grant(inspect=True)
+        b.emit(
+            "data_write",
+            pc=PROBE_ENTRY + 0x34,
+            addr=SB_PAYLOAD_START + 4,
+            value=0xEE,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        b.emit(
+            "data_write",
+            pc=PROBE_ENTRY + 0x38,
+            addr=SB_PAYLOAD_START + 4,
+            value=0x00,  # restores byte immediately — still caught!
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "scratch.bounds")
+        self.assertIn("payload+4", str(ctx.exception))
+        self.assertIn("[0,4)", str(ctx.exception))
+
+        # 3) Discarded OOB read at payload+4 -> scratch.bounds
+        mon, b = _boot_with_grant(inspect=True)
+        b.emit(
+            "data_read",
+            pc=PROBE_ENTRY + 0x34,
+            addr=SB_PAYLOAD_START + 4,
+            value=0,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "scratch.bounds")
+
+        # 4) Access revoked after finish() -> scratch.revoked
+        mon, b = _boot_with_grant(inspect=True)
+        b.sb_finish(PROBE_ENTRY + 0x40, token=0x101, reason=0, ret_ok=1)
+        b.emit(
+            "data_write",
+            pc=PROBE_ENTRY + 0x48,
+            addr=SB_PAYLOAD_START,
+            value=1,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "scratch.revoked")
+
+        # 5) Access revoked when IRQ suspends foreground -> scratch.revoked
+        mon, b = _boot_with_grant(inspect=True)
+        b.emit(
+            "irq",
+            pc=PROBE_ENTRY + 0x34,
+            addr=0x001000,
+            sp=INIT_SP - 46,
+            irq_depth=1,
+            fg_delta=0,
+        )
+        b.emit(
+            "data_read",
+            pc=0x001004,
+            addr=SB_PAYLOAD_START,
+            value=0,
+            width=1,
+            sp=INIT_SP - 46,
+            irq_depth=1,
+            fg_delta=0,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "scratch.revoked")
+
+        # 6) Borrower writing scratch-bus header -> scratch.header_owner
+        mon, b = _boot_with_grant(inspect=True)
+        b.emit(
+            "data_write",
+            pc=PROBE_ENTRY + 0x34,
+            addr=SB_HEADER_START,
+            value=0,
+            width=4,
+            sp=INIT_SP - 42,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "scratch.header_owner")
+
+        # 7) Non-zero write during CLEANUP teardown -> scratch.teardown_limit
+        mon, b = _boot_with_grant(inspect=True)
+        b.sb_finish(PROBE_ENTRY + 0x40, token=0x101, reason=5, ret_ok=1)
+        b.sb_inspect(
+            PROBE_ENTRY + 0x44,
+            token=0x101,
+            ret_phase=3,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=5,
+        )
+        b.emit(
+            "data_write",
+            pc=PROBE_ENTRY + 0x48,
+            addr=SB_PAYLOAD_START,
+            value=0x55,  # non-zero write during CLEANUP!
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "scratch.teardown_limit")
+
+        # 8) Acquiring new work during CLEANUP callback -> scratch.teardown_limit
+        plan = _make_plan(include_fp=False, probe_max_scratch=8)
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.lc_cancel(PROBE_ENTRY + 0x20, reason=3)
+        b.ret_sub(PROBE_ENTRY + 0x30)
+        b.wrapper_exit()
+        b.wrapper_enter_and_stock_sched(pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=2, lc_reason=3)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=2, lc_reason=3)
+        b.ret_sub(PROBE_ENTRY + 0x30)
+        b.call_sub(SB_LC_ENTRY, lc_event=3, lc_reason=3)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=3, lc_reason=3)
+        b.sb_acquire(PROBE_ENTRY + 0x40, owner=1, size=4, ttl=5, ret_token=0x101)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "scratch.teardown_limit")
+
+        # 9) Incomplete payload wipe on _sb_acquire -> scratch.wipe_incomplete
+        mon = AcceptanceContractMonitor(
+            _make_plan(include_fp=False, probe_max_scratch=8)
+        )
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.emit(
+            "call",
+            pc=PROBE_ENTRY + 0x10,
+            addr=SB_ACQUIRE_ENTRY,
+            value=PROBE_ENTRY + 0x14,
+            sp=INIT_SP - 46,
+            er=(1, 4, 5, 0, 0x44, 0x55, 0x66),
+        )
+        for off in range(0, 92, 4):  # missed final 4 bytes!
+            b.emit(
+                "data_write",
+                pc=SB_CODE_START + 0x70,
+                addr=SB_PAYLOAD_START + off,
+                value=0,
+                width=4,
+                sp=INIT_SP - 46,
+            )
+        b.emit(
+            "return",
+            pc=SB_CODE_START + 0x90,
+            addr=PROBE_ENTRY + 0x14,
+            sp=INIT_SP - 42,
+            er=(0x101, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "scratch.wipe_incomplete")
+
+    # ------------------------------------------------------------------
+    # General rules, named exceptions, and real function-pages client
+    # ------------------------------------------------------------------
+
+    def test_main_ram_clear_zero_allowed_nonzero_denied(self) -> None:
+        plan = _make_plan()
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        # Zero write from main_ram_clear is allowed by explicit named exception
+        b.emit(
+            "data_write",
+            pc=MAIN_RAM_CLEAR_START + 0x10,
+            addr=LC_RAM_START,
+            value=0,
+            width=4,
+        )
+        mon.feed_all(b.events)
+
+        # Non-zero write from main_ram_clear is DENIED!
+        b2 = _StreamBuilder()
+        b2.emit(
+            "data_write",
+            pc=MAIN_RAM_CLEAR_START + 0x10,
+            addr=LC_RAM_START,
+            value=1,
+            width=1,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b2.events)
+        self.assertEqual(ctx.exception.rule, "mem.undeclared_write")
+
+    def test_function_pages_lifecycle_client_exceptions_and_no_lease(self) -> None:
+        """function-pages may write its RAM + named CANCEL flag exceptions, never scratch payload."""
+        plan = _make_plan(include_fp=True)
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.lc_cancel(PROBE_ENTRY + 0x10, reason=4)
+        b.ret_sub(PROBE_ENTRY + 0x20)
+        b.call_sub(FP_EVENT_ENTRY, lc_event=0)
+        b.emit(
+            "data_write",
+            pc=FP_EVENT_ENTRY + 0x08,
+            addr=FP_RAM_START,
+            value=0,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        b.ret_sub(FP_EVENT_ENTRY + 0x20)
+        b.wrapper_exit()
+
+        # Pass 2: CANCEL(4) + CLEANUP(4) -> function-pages writes named exceptions key_flags & popup
+        b.wrapper_enter_and_stock_sched(pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=2, lc_reason=4)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=2, lc_reason=4)
+        b.ret_sub(PROBE_ENTRY + 0x20)
+        b.call_sub(FP_EVENT_ENTRY, lc_event=2, lc_reason=4)
+        b.emit(
+            "data_write",
+            pc=FP_EVENT_ENTRY + 0x40,
+            addr=FP_KEY_FLAGS_ADDR,
+            value=1,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        b.emit(
+            "data_write",
+            pc=FP_EVENT_ENTRY + 0x44,
+            addr=FP_POPUP_FLAGS_ADDR,
+            value=0,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        b.ret_sub(FP_EVENT_ENTRY + 0x50)
+        b.call_sub(SB_LC_ENTRY, lc_event=3, lc_reason=4)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=3, lc_reason=4)
+        b.ret_sub(PROBE_ENTRY + 0x20)
+        b.call_sub(FP_EVENT_ENTRY, lc_event=3, lc_reason=4)
+        b.ret_sub(FP_EVENT_ENTRY + 0x50)
+        b.wrapper_exit()
+        mon.feed_all(b.events)
+        mon.finalize()
+
+        # Counterexample: function-pages touching scratch payload (no workspace lease) MUST fail!
+        mon_bad = AcceptanceContractMonitor(plan)
+        bb = _StreamBuilder()
+        bb.wrapper_enter_and_stock_sched(write_init=True)
+        bb.call_sub(FP_EVENT_ENTRY, lc_event=0)
+        bb.emit(
+            "data_write",
+            pc=FP_EVENT_ENTRY + 0x10,
+            addr=SB_PAYLOAD_START,
+            value=0x11,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad.feed_all(bb.events)
+        self.assertEqual(ctx.exception.rule, "scratch.revoked")
+
+        # Counterexample: function-pages inspecting probe's active token (no lease / wrong owner) MUST fail!
+        mon_bad2 = AcceptanceContractMonitor(
+            _make_plan(include_fp=True, probe_max_scratch=8)
+        )
+        bb2 = _StreamBuilder()
+        bb2.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        bb2.call_sub(SB_LC_ENTRY, lc_event=0)
+        bb2.ret_sub(SB_LC_ENTRY + 0x10)
+        bb2.call_sub(PROBE_ENTRY, lc_event=0)
+        bb2.sb_acquire(PROBE_ENTRY + 0x10, owner=1, size=8, ttl=5, ret_token=0x101)
+        bb2.ret_sub(PROBE_ENTRY + 0x20)
+        bb2.call_sub(FP_EVENT_ENTRY, lc_event=0)
+        bb2.sb_inspect(
+            FP_EVENT_ENTRY + 0x10,
+            token=0x101,
+            ret_phase=2,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=0,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad2.feed_all(bb2.events)
+        self.assertEqual(ctx.exception.rule, "scratch.owner_mismatch")
+
+        # Counterexample: function-pages finishing probe's active token MUST also fail!
+        mon_bad3 = AcceptanceContractMonitor(
+            _make_plan(include_fp=True, probe_max_scratch=8)
+        )
+        bb3 = _StreamBuilder()
+        bb3.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        bb3.call_sub(SB_LC_ENTRY, lc_event=0)
+        bb3.ret_sub(SB_LC_ENTRY + 0x10)
+        bb3.call_sub(PROBE_ENTRY, lc_event=0)
+        bb3.sb_acquire(PROBE_ENTRY + 0x10, owner=1, size=8, ttl=5, ret_token=0x101)
+        bb3.ret_sub(PROBE_ENTRY + 0x20)
+        bb3.call_sub(FP_EVENT_ENTRY, lc_event=0)
+        bb3.sb_finish(FP_EVENT_ENTRY + 0x10, token=0x101, reason=1, ret_ok=1)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon_bad3.feed_all(bb3.events)
+        self.assertEqual(ctx.exception.rule, "scratch.owner_mismatch")
+
+    def test_general_undeclared_write_io_fram_unexpected_call_and_missing_hit(
+        self,
+    ) -> None:
+        plan = _make_plan()
+
+        # 1) Undeclared RAM write
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.emit(
+            "data_write",
+            pc=PROBE_ENTRY + 0x10,
+            addr=0xFF9150,
+            value=0x42,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "mem.undeclared_write")
+
+        # 2) Unauthorized I/O write
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.emit(
+            "data_write",
+            pc=PROBE_ENTRY + 0x10,
+            addr=0xFFFF5E,
+            value=0x0F,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "io.unauthorized")
+
+        # 3) Unauthorized FRAM SPI transaction initiated by probe
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.emit(
+            "fram_write",
+            board="fram",
+            pc=PROBE_ENTRY + 0x20,
+            initiator_pc=PROBE_ENTRY + 0x10,
+            addr=0x0200,
+            value=0x5A,
+            width=1,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "fram.unauthorized")
+
+        # 4) Unexpected external call from probe
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.emit(
+            "call",
+            pc=PROBE_ENTRY + 0x10,
+            addr=0x01E7F4,  # unapproved stock beep helper
+            value=PROBE_ENTRY + 0x14,
+            sp=INIT_SP - 46,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "exec.unexpected_call")
+
+        # 4b) Internal helper tail-jumping to unapproved stock routine MUST fail exec.unexpected_call
+        mon = AcceptanceContractMonitor(plan)
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.emit(
+            "call",
+            pc=PROBE_ENTRY + 0x10,
+            addr=PROBE_ENTRY + 0x80,  # internal helper
+            value=PROBE_ENTRY + 0x14,
+            sp=INIT_SP - 46,
+        )
+        b.emit(
+            "jump",
+            pc=PROBE_ENTRY + 0x84,
+            addr=0x01E7F4,  # unapproved stock routine from helper!
+            sp=INIT_SP - 46,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "exec.unexpected_call")
+
+        # 4c) Scratch API clobbering ER4..ER6 MUST fail scratch.abi_regs even if caller restores later
+        mon = AcceptanceContractMonitor(
+            _make_plan(include_fp=False, probe_max_scratch=8)
+        )
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.emit(
+            "call",
+            pc=PROBE_ENTRY + 0x10,
+            addr=SB_ACQUIRE_ENTRY,
+            value=PROBE_ENTRY + 0x14,
+            sp=INIT_SP - 46,
+            er=(1, 4, 5, 0, 0x44, 0x55, 0x66),
+        )
+        b.emit(
+            "return",
+            pc=SB_CODE_START + 0x90,
+            addr=PROBE_ENTRY + 0x14,
+            sp=INIT_SP - 42,
+            er=(0x101, 0, 0, 0, 0x99, 0x55, 0x66),  # clobbered ER4!
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.feed_all(b.events)
+        self.assertEqual(ctx.exception.rule, "scratch.abi_regs")
+
+        # 5) Missing required hit on empty run
+        mon = AcceptanceContractMonitor(plan)
+        with self.assertRaises(ContractFailure) as ctx:
+            mon.finalize()
+        self.assertEqual(ctx.exception.rule, "contract.missing_hit")
+
+    # ------------------------------------------------------------------
+    # Composed image verification, CLI parsing, and fail-closed observer check
+    # ------------------------------------------------------------------
+
+    def test_composed_image_stale_bytes_and_unknown_slot_attribution(self) -> None:
+        main_img = bytearray(b"\xff" * 393216)
+        panel_img = bytes(b"\xff" * 393216)
+        lc_code = b"\x54\x70" * 128
+        sb_code = b"\x54\x70" * 128
+        main_img[LC_CODE_START : LC_CODE_START + len(lc_code)] = lc_code
+        main_img[SB_CODE_START : SB_CODE_START + len(sb_code)] = sb_code
+        main_img[LC_HANDLERS_BASE : LC_HANDLERS_BASE + 4] = SB_LC_ENTRY.to_bytes(
+            4, "big"
+        )
+        compiled = {
+            "lifecycle-bus": {"main": [Region(LC_CODE_START, lc_code, erased=True)]},
+            "scratch-bus": {"main": [Region(SB_CODE_START, sb_code, erased=True)]},
+        }
+
+        # Happy build with real [lifecycle] patch (scratch-bus slot 0) + test-only overlay in slot 1
+        main_img[LC_HANDLERS_BASE + 4 : LC_HANDLERS_BASE + 8] = PROBE_ENTRY.to_bytes(
+            4, "big"
+        )
+        overlay = ContractOverlaySpec(
+            name="probe",
+            code_ranges=((PROBE_ENTRY, PROBE_END),),
+            ram_ranges=((PROBE_RAM_START, PROBE_RAM_END),),
+            lifecycle_slot=1,
+            lifecycle_entry=PROBE_ENTRY,
+            max_scratch_bytes=96,
+        )
+        plan = build_composed_contract_plan(
+            scenario="overlay_ok",
+            selected_contracts=("lifecycle-bus", "scratch-bus"),
+            patches=("lifecycle-bus", "scratch-bus"),
+            main_image=bytes(main_img),
+            panel_image=panel_img,
+            compiled_by_patch=compiled,
+            overlays=(overlay,),
+        )
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(plan.lifecycle_slots[0], (SB_LC_ENTRY, "scratch-bus"))
+        self.assertEqual(plan.lifecycle_slots[1], (PROBE_ENTRY, "probe"))
+
+        # Real [workspace] declarations (swr-plot 52 B owner 4, swr-sweep 64 B owner 5)
+        # MUST be derived automatically from patch.toml, while non-workspace clients stay 0.
+        ws_img = bytearray(main_img)
+        fp_code = b"\x54\x70" * 128
+        plot_code = b"\x54\x70" * 128
+        sweep_code = b"\x54\x70" * 128
+        plot_entry = 0x4B000
+        sweep_entry = 0x4C000
+        ws_img[FP_EVENT_ENTRY : FP_EVENT_ENTRY + len(fp_code)] = fp_code
+        ws_img[plot_entry : plot_entry + len(plot_code)] = plot_code
+        ws_img[sweep_entry : sweep_entry + len(sweep_code)] = sweep_code
+        ws_img[LC_HANDLERS_BASE + 8 : LC_HANDLERS_BASE + 12] = FP_EVENT_ENTRY.to_bytes(
+            4, "big"
+        )
+        ws_img[LC_HANDLERS_BASE + 20 : LC_HANDLERS_BASE + 24] = plot_entry.to_bytes(
+            4, "big"
+        )
+        ws_img[LC_HANDLERS_BASE + 24 : LC_HANDLERS_BASE + 28] = sweep_entry.to_bytes(
+            4, "big"
+        )
+        ws_compiled = {
+            **compiled,
+            "function-pages": {"main": [Region(FP_EVENT_ENTRY, fp_code, erased=True)]},
+            "swr-plot": {"main": [Region(plot_entry, plot_code, erased=True)]},
+            "swr-sweep": {"main": [Region(sweep_entry, sweep_code, erased=True)]},
+        }
+        ws_plan = build_composed_contract_plan(
+            scenario="workspace_limits",
+            selected_contracts=("lifecycle-bus", "scratch-bus"),
+            patches=(
+                "lifecycle-bus",
+                "scratch-bus",
+                "function-pages",
+                "swr-plot",
+                "swr-sweep",
+            ),
+            main_image=bytes(ws_img),
+            panel_image=panel_img,
+            compiled_by_patch=ws_compiled,
+            overlays=(overlay,),
+        )
+        self.assertIsNotNone(ws_plan)
+        assert ws_plan is not None
+        self.assertEqual(ws_plan.actors["function-pages"].max_scratch_bytes, 0)
+        self.assertIsNone(ws_plan.actors["function-pages"].scratch_owner_id)
+        self.assertEqual(ws_plan.actors["swr-plot"].max_scratch_bytes, 52)
+        self.assertEqual(ws_plan.actors["swr-plot"].scratch_owner_id, 4)
+        self.assertEqual(ws_plan.actors["swr-sweep"].max_scratch_bytes, 64)
+        self.assertEqual(ws_plan.actors["swr-sweep"].scratch_owner_id, 5)
+
+        # Counterexample: swr-plot acquiring with wrong owner_id (5 instead of 4) MUST fail!
+        ws_mon = AcceptanceContractMonitor(ws_plan)
+        wb = _StreamBuilder()
+        wb.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        wb.call_sub(SB_LC_ENTRY, lc_event=0)
+        wb.ret_sub(SB_LC_ENTRY + 0x10)
+        wb.call_sub(PROBE_ENTRY, lc_event=0)
+        wb.ret_sub(PROBE_ENTRY + 0x10)
+        wb.call_sub(FP_EVENT_ENTRY, lc_event=0)
+        wb.ret_sub(FP_EVENT_ENTRY + 0x10)
+        wb.call_sub(plot_entry, lc_event=0)
+        wb.sb_acquire(plot_entry + 0x10, owner=5, size=52, ttl=5, ret_token=0x105)
+        with self.assertRaises(ContractFailure) as ctx:
+            ws_mon.feed_all(wb.events)
+        self.assertEqual(ctx.exception.rule, "scratch.owner_mismatch")
+
+        # Passing foreground tool callback (swr-plot _plot_tool outside lifecycle dispatch):
+        # acquire, inspect, write within [0, 52), return -> revokes grant; second call
+        # uses internal helper tail-calling jmp @inspect, then close helper tail-calling jmp @confirm.
+        fg_mon = AcceptanceContractMonitor(ws_plan)
+        fb = _StreamBuilder()
+        # Pass 1: INIT all lifecycle slots (0, 1, 2, 5, 6)
+        fb.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        for entry in (
+            SB_LC_ENTRY,
+            PROBE_ENTRY,
+            FP_EVENT_ENTRY,
+            plot_entry,
+            sweep_entry,
+        ):
+            fb.call_sub(entry, lc_event=0)
+            fb.ret_sub(entry + 0x10)
+        fb.wrapper_exit()
+
+        # Pass 2: Inside stock scheduler, function-pages calls _plot_tool (foreground tool callback!)
+        fb.emit(
+            "call",
+            pc=HOOK_ADDR,
+            addr=LC_CODE_START + 0x10,
+            value=HOOK_CONT_ADDR,
+            sp=INIT_SP - 4,
+        )
+        fb.emit(
+            "call",
+            pc=LC_CODE_START + 0x18,
+            addr=SCHED_STUB_ADDR,
+            value=LC_CODE_START + 0x1C,
+            sp=INIT_SP - 8,
+        )
+        # function-pages calls swr-plot _plot_tool (0x4B000)
+        fb.emit(
+            "call",
+            pc=FP_EVENT_ENTRY + 0x80,
+            addr=plot_entry,
+            value=FP_EVENT_ENTRY + 0x84,
+            sp=INIT_SP - 20,
+        )
+        # _plot_tool calls _sb_acquire(owner=4, size=52, ttl=30000)
+        fb.sb_acquire(plot_entry + 0x20, owner=4, size=52, ttl=30000, ret_token=0x104)
+        # _plot_tool calls _sb_inspect(0x104) -> grants [0, 52) strictly to this invocation
+        fb.sb_inspect(
+            plot_entry + 0x30,
+            token=0x104,
+            ret_phase=2,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=0,
+        )
+        # _plot_tool writes payload+44 (within [0, 52)) and grid buffer outside own RAM
+        fb.emit(
+            "data_write",
+            pc=plot_entry + 0x40,
+            addr=SB_PAYLOAD_START + 44,
+            value=0x1C20,
+            width=2,
+            sp=INIT_SP - 20,
+        )
+        fb.emit(
+            "data_write",
+            pc=plot_entry + 0x44,
+            addr=0xFF2601,
+            value=10,
+            width=1,
+            sp=INIT_SP - 20,
+        )
+        # _plot_tool returns -> invocation-local inspect grant revoked!
+        fb.emit(
+            "return",
+            pc=plot_entry + 0x50,
+            addr=FP_EVENT_ENTRY + 0x84,
+            sp=INIT_SP - 16,
+        )
+        # function-pages _fp_key returns to key-bus while stock_sched is still active!
+        fb.emit(
+            "return",
+            pc=FP_EVENT_ENTRY + 0x90,
+            addr=0x41980,
+            sp=INIT_SP - 12,
+        )
+        # Second _plot_tool invocation: calls internal helper which tail-calls jmp @confirm after finish+inspect+wipe
+        fb.emit(
+            "call",
+            pc=FP_EVENT_ENTRY + 0x88,
+            addr=plot_entry,
+            value=FP_EVENT_ENTRY + 0x8C,
+            sp=INIT_SP - 20,
+        )
+        # Internal helper call (bsr plot_lease_close)
+        fb.emit(
+            "call",
+            pc=plot_entry + 0x60,
+            addr=plot_entry + 0xC0,
+            value=plot_entry + 0x64,
+            sp=INIT_SP - 24,
+        )
+        fb.sb_finish(plot_entry + 0xC8, token=0x104, reason=0, ret_ok=1)
+        fb.sb_inspect(
+            plot_entry + 0xD0,
+            token=0x104,
+            ret_phase=3,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=0,
+        )
+        # Zero-wipe payload+0..4 during CLEANUP
+        fb.emit(
+            "data_write",
+            pc=plot_entry + 0xD8,
+            addr=SB_PAYLOAD_START,
+            value=0,
+            width=4,
+            sp=INIT_SP - 24,
+        )
+        # Tail-call jmp @_sb_confirm -> returns directly to plot_entry + 0x64!
+        fb.emit(
+            "jump",
+            pc=plot_entry + 0xE0,
+            addr=SB_CONFIRM_ENTRY,
+            sp=INIT_SP - 24,
+            er=(0x104, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        fb.emit(
+            "return",
+            pc=SB_CODE_START + 0xC0,
+            addr=plot_entry + 0x64,
+            sp=INIT_SP - 20,
+            er=(1, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        # Return from _plot_tool
+        fb.emit(
+            "return",
+            pc=plot_entry + 0x70,
+            addr=FP_EVENT_ENTRY + 0x8C,
+            sp=INIT_SP - 16,
+        )
+        # Return from stock_sched, read pulse=0, exit wrapper
+        fb.emit(
+            "return",
+            pc=SCHED_STUB_ADDR + 0x20,
+            addr=LC_CODE_START + 0x1C,
+            sp=INIT_SP - 4,
+            er=POST_ER,
+            ccr=POST_CCR,
+        )
+        fb.emit(
+            "data_read",
+            pc=LC_CODE_START + 0x24,
+            addr=DIAL_MOTION_FLAGS,
+            value=0,
+            width=1,
+            sp=INIT_SP - 4,
+        )
+        fb.wrapper_exit()
+        fg_mon.feed_all(fb.events)
+        fg_mon.finalize()
+
+        # Counterexample: re-entering _plot_tool after return without re-inspecting MUST fail scratch.inspect_required!
+        fg_bad = AcceptanceContractMonitor(ws_plan)
+        fb2 = _StreamBuilder()
+        fb2.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        for entry in (
+            SB_LC_ENTRY,
+            PROBE_ENTRY,
+            FP_EVENT_ENTRY,
+            plot_entry,
+            sweep_entry,
+        ):
+            fb2.call_sub(entry, lc_event=0)
+            fb2.ret_sub(entry + 0x10)
+        fb2.wrapper_exit()
+        # First _plot_tool call acquires & inspects, then returns
+        fb2.emit(
+            "call",
+            pc=FP_EVENT_ENTRY + 0x80,
+            addr=plot_entry,
+            value=FP_EVENT_ENTRY + 0x84,
+            sp=INIT_SP - 20,
+        )
+        fb2.sb_acquire(plot_entry + 0x20, owner=4, size=52, ttl=30000, ret_token=0x104)
+        fb2.sb_inspect(
+            plot_entry + 0x30,
+            token=0x104,
+            ret_phase=2,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=0,
+        )
+        fb2.emit(
+            "return",
+            pc=plot_entry + 0x50,
+            addr=FP_EVENT_ENTRY + 0x84,
+            sp=INIT_SP - 16,
+        )
+        # Second _plot_tool call skips _sb_inspect and tries to write payload -> MUST FAIL!
+        fb2.emit(
+            "call",
+            pc=FP_EVENT_ENTRY + 0x88,
+            addr=plot_entry,
+            value=FP_EVENT_ENTRY + 0x8C,
+            sp=INIT_SP - 20,
+        )
+        fb2.emit(
+            "data_write",
+            pc=plot_entry + 0x40,
+            addr=SB_PAYLOAD_START,
+            value=0x55,
+            width=1,
+            sp=INIT_SP - 20,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            fg_bad.feed_all(fb2.events)
+        self.assertEqual(ctx.exception.rule, "scratch.inspect_required")
+
+        # Passing: swr-plot TICK calls swr_sample (0x48600) and swr-sweep TICK calls tx_call (0x42504)
+        # while holding an inspected lease; neither external service inherits scratch access.
+        svc_mon = AcceptanceContractMonitor(ws_plan)
+        sb = _StreamBuilder()
+        sb.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        for entry in (
+            SB_LC_ENTRY,
+            PROBE_ENTRY,
+            FP_EVENT_ENTRY,
+            plot_entry,
+            sweep_entry,
+        ):
+            sb.call_sub(entry, lc_event=0)
+            sb.ret_sub(entry + 0x10)
+        sb.wrapper_exit()
+        # Pass 2: TICK (pulse=1)
+        sb.wrapper_enter_and_stock_sched(write_init=False, pulse_val=1)
+        sb.call_sub(SB_LC_ENTRY, lc_event=1)
+        sb.ret_sub(SB_LC_ENTRY + 0x10)
+        sb.call_sub(PROBE_ENTRY, lc_event=1)
+        sb.ret_sub(PROBE_ENTRY + 0x10)
+        sb.call_sub(FP_EVENT_ENTRY, lc_event=1)
+        sb.ret_sub(FP_EVENT_ENTRY + 0x10)
+        # swr-plot TICK: acquires, inspects, calls swr_sample (0x48600), then writes payload
+        sb.call_sub(plot_entry, lc_event=1)
+        sb.sb_acquire(plot_entry + 0x10, owner=4, size=52, ttl=10, ret_token=0x104)
+        sb.sb_inspect(
+            plot_entry + 0x20,
+            token=0x104,
+            ret_phase=2,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=0,
+        )
+        sb.emit(
+            "call",
+            pc=plot_entry + 0x30,
+            addr=0x048600,
+            value=plot_entry + 0x34,
+            sp=INIT_SP - 46,
+        )
+        sb.emit(
+            "return",
+            pc=0x048640,
+            addr=plot_entry + 0x34,
+            sp=INIT_SP - 42,
+        )
+        sb.emit(
+            "data_write",
+            pc=plot_entry + 0x38,
+            addr=SB_PAYLOAD_START + 10,
+            value=15,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        sb.ret_sub(plot_entry + 0x40)
+        # swr-sweep TICK: calls tx_call (0x42504) cleanly
+        sb.call_sub(sweep_entry, lc_event=1)
+        sb.emit(
+            "call",
+            pc=sweep_entry + 0x20,
+            addr=0x042504,
+            value=sweep_entry + 0x24,
+            sp=INIT_SP - 46,
+        )
+        sb.emit(
+            "return",
+            pc=0x042580,
+            addr=sweep_entry + 0x24,
+            sp=INIT_SP - 42,
+        )
+        sb.ret_sub(sweep_entry + 0x30)
+        sb.wrapper_exit()
+        svc_mon.feed_all(sb.events)
+        svc_mon.finalize()
+
+        # Counterexample: external service (swr_sample) MUST NOT inherit caller's scratch inspect!
+        svc_bad = AcceptanceContractMonitor(ws_plan)
+        sb2 = _StreamBuilder()
+        sb2.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        for entry in (
+            SB_LC_ENTRY,
+            PROBE_ENTRY,
+            FP_EVENT_ENTRY,
+            plot_entry,
+            sweep_entry,
+        ):
+            sb2.call_sub(entry, lc_event=0)
+            sb2.ret_sub(entry + 0x10)
+        sb2.wrapper_exit()
+        sb2.wrapper_enter_and_stock_sched(write_init=False, pulse_val=1)
+        sb2.call_sub(SB_LC_ENTRY, lc_event=1)
+        sb2.ret_sub(SB_LC_ENTRY + 0x10)
+        sb2.call_sub(PROBE_ENTRY, lc_event=1)
+        sb2.ret_sub(PROBE_ENTRY + 0x10)
+        sb2.call_sub(FP_EVENT_ENTRY, lc_event=1)
+        sb2.ret_sub(FP_EVENT_ENTRY + 0x10)
+        sb2.call_sub(plot_entry, lc_event=1)
+        sb2.sb_acquire(plot_entry + 0x10, owner=4, size=52, ttl=10, ret_token=0x104)
+        sb2.sb_inspect(
+            plot_entry + 0x20,
+            token=0x104,
+            ret_phase=2,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=0,
+        )
+        sb2.emit(
+            "call",
+            pc=plot_entry + 0x30,
+            addr=0x048600,
+            value=plot_entry + 0x34,
+            sp=INIT_SP - 46,
+        )
+        sb2.emit(
+            "data_write",
+            pc=0x048610,
+            addr=SB_PAYLOAD_START,
+            value=1,
+            width=1,
+            sp=INIT_SP - 46,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            svc_bad.feed_all(sb2.events)
+        self.assertEqual(ctx.exception.rule, "scratch.revoked")
+
+        # Counterexample: CANCEL subscriber tail-jumping jmp @_sb_acquire MUST fail scratch.teardown_limit!
+        tail_bad = AcceptanceContractMonitor(_make_plan(include_fp=False))
+        tb = _StreamBuilder()
+        tb.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        tb.call_sub(SB_LC_ENTRY, lc_event=0)
+        tb.ret_sub(SB_LC_ENTRY + 0x10)
+        tb.call_sub(PROBE_ENTRY, lc_event=0)
+        tb.ret_sub(PROBE_ENTRY + 0x10)
+        tb.wrapper_exit()
+        # Request deferred cancel(reason=1)
+        tb.lc_cancel(0x010000, reason=1)
+        # Pass 2: CANCEL(1) dispatched; slot 1 tail-jumps to _sb_acquire -> MUST fail!
+        tb.wrapper_enter_and_stock_sched(write_init=False, pulse_val=0)
+        tb.call_sub(SB_LC_ENTRY, lc_event=2, lc_reason=1)
+        tb.ret_sub(SB_LC_ENTRY + 0x10)
+        tb.call_sub(PROBE_ENTRY, lc_event=2, lc_reason=1)
+        tb.emit(
+            "jump",
+            pc=PROBE_ENTRY + 0x10,
+            addr=SB_ACQUIRE_ENTRY,
+            sp=INIT_SP - 42,
+            er=(1, 8, 5, 0, 0x44, 0x55, 0x66),
+        )
+        for off in range(0, 96, 4):
+            tb.emit(
+                "data_write",
+                pc=SB_CODE_START + 0x40,
+                addr=SB_PAYLOAD_START + off,
+                value=0,
+                width=4,
+                sp=INIT_SP - 42,
+            )
+        tb.emit(
+            "return",
+            pc=SB_CODE_START + 0x90,
+            addr=LC_DISPATCH_PC + 4,
+            sp=INIT_SP - 38,
+            er=(0x101, 0, 0, 0, 0x44, 0x55, 0x66),
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            tail_bad.feed_all(tb.events)
+        self.assertEqual(ctx.exception.rule, "scratch.teardown_limit")
+
+        # Passing + counterexample: swr-sweep phase-3 CLEANUP recovery may write restored
+        # original frequency at payload+52..55 and VFO A FREQ, but writing non-zero to
+        # payload+0 during CLEANUP MUST still fail scratch.teardown_limit!
+        sw_rec_mon = AcceptanceContractMonitor(ws_plan)
+        sr = _StreamBuilder()
+        sr.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        for entry in (
+            SB_LC_ENTRY,
+            PROBE_ENTRY,
+            FP_EVENT_ENTRY,
+            plot_entry,
+            sweep_entry,
+        ):
+            sr.call_sub(entry, lc_event=0)
+            sr.ret_sub(entry + 0x10)
+        sr.wrapper_exit()
+        # Pass 2: swr-sweep acquires 64 B with ttl=1 in TICK
+        sr.wrapper_enter_and_stock_sched(write_init=False, pulse_val=1)
+        for entry in (SB_LC_ENTRY, PROBE_ENTRY, FP_EVENT_ENTRY, plot_entry):
+            sr.call_sub(entry, lc_event=1)
+            sr.ret_sub(entry + 0x10)
+        sr.call_sub(sweep_entry, lc_event=1)
+        sr.sb_acquire(sweep_entry + 0x10, owner=5, size=64, ttl=1, ret_token=0x105)
+        sr.ret_sub(sweep_entry + 0x20)
+        sr.wrapper_exit()
+        # Pass 3: slot 0 TICK expires TTL -> phase 3 (CLEANUP, reason 255); swr-sweep inspects
+        # in phase 3 and writes restored freq at payload+52..55 + VFO A FREQ (0xFF2114) -> ALLOWED!
+        sr.wrapper_enter_and_stock_sched(write_init=False, pulse_val=1)
+        for entry in (SB_LC_ENTRY, PROBE_ENTRY, FP_EVENT_ENTRY, plot_entry):
+            sr.call_sub(entry, lc_event=1)
+            sr.ret_sub(entry + 0x10)
+        sr.call_sub(sweep_entry, lc_event=1)
+        sr.sb_inspect(
+            sweep_entry + 0x10,
+            token=0x105,
+            ret_phase=3,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=255,
+        )
+        sr.emit(
+            "data_write",
+            pc=sweep_entry + 0x20,
+            addr=SB_PAYLOAD_START + 52,
+            value=7074000,
+            width=4,
+            sp=INIT_SP - 42,
+        )
+        sr.emit(
+            "data_write",
+            pc=sweep_entry + 0x24,
+            addr=0xFF2114,
+            value=7074000,
+            width=4,
+            sp=INIT_SP - 42,
+        )
+        sr.ret_sub(sweep_entry + 0x30)
+        sr.wrapper_exit()
+        sw_rec_mon.feed_all(sr.events)
+        sw_rec_mon.finalize()
+
+        # Counterexample: non-zero write at payload+0 during phase-3 CLEANUP still fails!
+        sw_rec_bad = AcceptanceContractMonitor(ws_plan)
+        sr2 = _StreamBuilder()
+        sr2.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        for entry in (
+            SB_LC_ENTRY,
+            PROBE_ENTRY,
+            FP_EVENT_ENTRY,
+            plot_entry,
+            sweep_entry,
+        ):
+            sr2.call_sub(entry, lc_event=0)
+            sr2.ret_sub(entry + 0x10)
+        sr2.wrapper_exit()
+        sr2.wrapper_enter_and_stock_sched(write_init=False, pulse_val=1)
+        for entry in (SB_LC_ENTRY, PROBE_ENTRY, FP_EVENT_ENTRY, plot_entry):
+            sr2.call_sub(entry, lc_event=1)
+            sr2.ret_sub(entry + 0x10)
+        sr2.call_sub(sweep_entry, lc_event=1)
+        sr2.sb_acquire(sweep_entry + 0x10, owner=5, size=64, ttl=1, ret_token=0x105)
+        sr2.ret_sub(sweep_entry + 0x20)
+        sr2.wrapper_exit()
+        sr2.wrapper_enter_and_stock_sched(write_init=False, pulse_val=1)
+        for entry in (SB_LC_ENTRY, PROBE_ENTRY, FP_EVENT_ENTRY, plot_entry):
+            sr2.call_sub(entry, lc_event=1)
+            sr2.ret_sub(entry + 0x10)
+        sr2.call_sub(sweep_entry, lc_event=1)
+        sr2.sb_inspect(
+            sweep_entry + 0x10,
+            token=0x105,
+            ret_phase=3,
+            ret_ptr=SB_PAYLOAD_START,
+            ret_reason=255,
+        )
+        sr2.emit(
+            "data_write",
+            pc=sweep_entry + 0x20,
+            addr=SB_PAYLOAD_START,
+            value=0x12,
+            width=1,
+            sp=INIT_SP - 42,
+        )
+        with self.assertRaises(ContractFailure) as ctx:
+            sw_rec_bad.feed_all(sr2.events)
+        self.assertEqual(ctx.exception.rule, "scratch.teardown_limit")
+
+        # Unattributed slot pointer MUST fail with exec.unknown_actor
+        with self.assertRaises(ContractFailure) as ctx:
+            build_composed_contract_plan(
+                scenario="overlay_missing",
+                selected_contracts=("lifecycle-bus",),
+                patches=("lifecycle-bus",),
+                main_image=bytes(main_img),
+                panel_image=panel_img,
+                compiled_by_patch=compiled,
+                overlays=(),
+            )
+        self.assertEqual(ctx.exception.rule, "exec.unknown_actor")
+
+        # Stale/mismatched composed image bytes MUST fail with image.stale_or_mismatch
+        bad_main = bytearray(main_img)
+        bad_main[LC_CODE_START] ^= 0xFF
+        with self.assertRaises(ContractFailure) as ctx:
+            build_composed_contract_plan(
+                scenario="stale_image",
+                selected_contracts=("lifecycle-bus",),
+                patches=("lifecycle-bus",),
+                main_image=bytes(bad_main),
+                panel_image=panel_img,
+                compiled_by_patch=compiled,
+                overlays=(overlay,),
+            )
+        self.assertEqual(ctx.exception.rule, "image.stale_or_mismatch")
+
+    def test_cli_contract_parsing_and_observer_fail_closed(self) -> None:
+        self.assertEqual(parse_assert_contracts(None), ())
+        self.assertEqual(parse_assert_contracts([]), ("lifecycle-bus", "scratch-bus"))
+        self.assertEqual(
+            parse_assert_contracts(["lifecycle-bus,scratch-bus"]),
+            ("lifecycle-bus", "scratch-bus"),
+        )
+        with self.assertRaises(ValueError):
+            parse_assert_contracts(["nonexistent-bus"])
+
+        # Missing observer API on RadioSim MUST fail closed (no silent fallback)
+        class _OldRadioSim:
+            pass
+
+        class _OldMod:
+            RadioSim = _OldRadioSim
+
+        with self.assertRaises(ContractFailure) as ctx:
+            verify_radiosim_observer_support(_OldMod)
+        self.assertEqual(ctx.exception.rule, "observer.unsupported")
+
+        # Mismatched ABI version MUST fail closed
+        class _BadAbiSim:
+            def enable_observer(self, *args, **kwargs): ...
+            def drain_observer_events(self): ...
+            def observer_status(self): ...
+
+        class _BadAbiMod:
+            RadioSim = _BadAbiSim
+            OBS_ABI_VERSION = OBSERVER_ABI_VERSION + 99
+
+        with self.assertRaises(ContractFailure) as ctx:
+            verify_radiosim_observer_support(_BadAbiMod)
+        self.assertEqual(ctx.exception.rule, "observer.unsupported")
+
+    def test_observed_radiosim_wrapper_chunks_drains_and_handles_restore(self) -> None:
+        """ObservedRadioSim attaches before step 0, drains every chunk, and finalizes before restore."""
+
+        class _MockObsError(RuntimeError):
+            pass
+
+        class _MockSim:
+            def __init__(self, main: bytes, panel: bytes) -> None:
+                self.main = main
+                self.panel = panel
+                self.enabled = False
+                self.step_calls: list[int] = []
+                self.restored = False
+                self._queue: list[FakeObsEvent] = []
+                self._next_step_batches: list[list[FakeObsEvent]] = []
+                # Match real RadioSim.__init__, which calls self.reset() before returning!
+                self.reset()
+
+            def enable_observer(
+                self, rules, *, max_events=65536, observe_fram=False
+            ) -> None:
+                assert not self.step_calls, "observer must attach before any execution"
+                self.enabled = True
+                self.rules = rules
+                self.observe_fram = observe_fram
+
+            def disable_observer(self) -> None:
+                self.enabled = False
+
+            def observer_status(self):
+                return type(
+                    "St", (), {"dropped": 1, "capacity": 64, "total_matched": 65}
+                )()
+
+            def drain_observer_events(self):
+                out = list(self._queue)
+                self._queue.clear()
+                return out
+
+            def step_ms(self, ms: int) -> None:
+                self.step_calls.append(ms)
+                if self._next_step_batches:
+                    self._queue.extend(self._next_step_batches.pop(0))
+
+            def reset(self) -> None:
+                pass
+
+            def power_cycle(self, *, seed_power_on: bool = True) -> None:
+                pass
+
+            def restore(self, snap: bytes) -> None:
+                assert not self.enabled, "restore must disable observer first"
+                self.restored = True
+
+        class _MockMod:
+            RadioSim = _MockSim
+            SimObserverError = _MockObsError
+            OBS_ABI_VERSION = OBSERVER_ABI_VERSION
+            OBS_BOARD_MAIN = 1
+            OBS_WATCH_READ = 1
+            OBS_WATCH_WRITE = 2
+            OBS_WATCH_DEST = 0x10
+            OBS_WATCH_ORIGIN = 0x20
+            OBS_WATCH_CONTROL = 0x40
+
+            @staticmethod
+            def ObsRule(board, flags, lo=0, hi=0):
+                return (board, flags, lo, hi)
+
+        plan = _make_plan(include_fp=False)
+        mon = AcceptanceContractMonitor(plan)
+        sim = create_observed_sim(
+            _MockMod, b"\xff" * 16, b"\xff" * 16, plan, mon, step_chunk_ms=100
+        )
+        self.assertTrue(sim.enabled)
+        self.assertTrue(sim.observe_fram)
+
+        # Queue a valid INIT pass and step 250ms -> chunked into 100, 100, 50
+        b = _StreamBuilder()
+        b.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b.call_sub(SB_LC_ENTRY, lc_event=0)
+        b.ret_sub(SB_LC_ENTRY + 0x10)
+        b.call_sub(PROBE_ENTRY, lc_event=0)
+        b.ret_sub(PROBE_ENTRY + 0x10)
+        b.wrapper_exit()
+        sim._queue.extend(b.events)
+        sim.step_ms(250)
+        self.assertEqual(sim.step_calls, [100, 100, 50])
+
+        # Direct restore() during an observed session MUST fail closed (observer.restore_rejected)
+        with self.assertRaises(ContractFailure) as ctx:
+            sim.restore(b"mid-test-snap")
+        self.assertEqual(ctx.exception.rule, "observer.restore_rejected")
+        self.assertTrue(sim.enabled)
+        self.assertFalse(sim.restored)
+
+        # Explicit baseline parity handoff finalizes contracts first, then disables observer cleanly
+        sim.finish_observation_and_restore_baseline(b"stock-snap")
+        self.assertFalse(sim.enabled)
+        self.assertTrue(sim.restored)
+        self.assertEqual(sim.finalize_contracts().lifecycle_inits, 1)
+
+        # Quiescing mid-wrapper boundary: step stops inside wrapper, finalize steps 1 ms to complete it
+        mon2 = AcceptanceContractMonitor(plan)
+        sim2 = create_observed_sim(
+            _MockMod, b"\xff" * 16, b"\xff" * 16, plan, mon2, step_chunk_ms=100
+        )
+        b2 = _StreamBuilder()
+        b2.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        b2.call_sub(SB_LC_ENTRY, lc_event=0)
+        b2.ret_sub(SB_LC_ENTRY + 0x10)
+        b2.call_sub(PROBE_ENTRY, lc_event=0)
+        b2.ret_sub(PROBE_ENTRY + 0x10)
+        split = len(b2.events)
+        b2.wrapper_exit()
+        sim2._next_step_batches = [b2.events[:split], b2.events[split:]]
+        sim2.step_ms(50)
+        self.assertTrue(mon2.has_active_frames())
+        stats2 = sim2.finalize_contracts()
+        self.assertEqual(stats2.lifecycle_inits, 1)
+        self.assertEqual(sim2.step_calls, [50, 1])
+
+        # Genuinely hung invocation still fails exec.incomplete_run after bounded 20 ms allowance
+        mon3 = AcceptanceContractMonitor(plan)
+        sim3 = create_observed_sim(
+            _MockMod, b"\xff" * 16, b"\xff" * 16, plan, mon3, step_chunk_ms=100
+        )
+        b3 = _StreamBuilder()
+        b3.wrapper_enter_and_stock_sched(write_init=True, pulse_val=0)
+        sim3._next_step_batches = [b3.events]
+        sim3.step_ms(10)
+        with self.assertRaises(ContractFailure) as ctx:
+            sim3.finalize_contracts()
+        self.assertEqual(ctx.exception.rule, "exec.incomplete_run")
+
+    def test_named_exception_dataclass_matching(self) -> None:
+        exc = ContractException(
+            id="demo.exc",
+            actor="probe",
+            entry_or_phase="TICK",
+            access_kind="data_write",
+            lo=0xFF2000,
+            hi=0xFF2002,
+            value_exact=0,
+            rationale="demo",
+            test_ref="self",
+        )
+        self.assertTrue(
+            exc.matches_mem(
+                actor="probe",
+                phase="TICK",
+                kind="data_write",
+                addr=0xFF2000,
+                width=2,
+                value=0,
+            )
+        )
+        self.assertFalse(
+            exc.matches_mem(
+                actor="probe",
+                phase="INIT",
+                kind="data_write",
+                addr=0xFF2000,
+                width=2,
+                value=0,
+            )
+        )
+        self.assertFalse(
+            exc.matches_mem(
+                actor="probe",
+                phase="TICK",
+                kind="data_write",
+                addr=0xFF2000,
+                width=2,
+                value=1,
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
