@@ -2,7 +2,7 @@
 # Single source of truth for upstream patch digests across ft-891-patches (RadioSim
 # acceptance, bench-kit, changelog validation) and ft-891-firmware-study (site/web/catalog.js).
 repo = "rwjblue/891flash"
-revision = "e0cc5c8e1636eb0aa4453fdbc99e3900e5b0dc6e"
+revision = "186b031141207b6768b08b8f4761dbeb433ef883"
 
 # Ordered list of upstream patches included in the Recommended Pack (stack order).
 recommended = [
