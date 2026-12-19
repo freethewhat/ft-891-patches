@@ -2,6 +2,26 @@
 
 Generated from [dated notes](changelog/). [How to contribute](CONTRIBUTING.md#changelog).
 
+## 2026-12-19
+
+### Added
+
+- Enforce Key Bus 1.0/1.1 acceptance contracts in dual-MCU RadioSim runs (`--assert-contracts --contract key-bus`), covering version-derived routing, modal priority, consumption vs. stock fallback, short-release suppression, ER2-relative preview bounds (including transient restored writes), extended phases 4–5 in modal slots 4–7, consumed-turn APO reset, and KBT1 data protection. [ft-891-firmware-study#476](https://github.com/rwjblue/ft-891-firmware-study/issues/476)
+
+## 2026-12-18
+
+### Added
+
+- Add dual-MCU runtime contract verification (`tools/acceptance_contracts.py` and `tools/acceptance.py --assert-contracts`) for `lifecycle-bus` and `scratch-bus` on composed images including test-only overlays (`SyntheticLease`), enforcing cold-boot native observation, RAM-clear epoch `INIT` rules, pulse gating, slot ordering, deferred cancellation, register/stack/foreground budgets, scratch lease state/inspection/bounds/revocation/teardown, and explicit named exceptions with offline passing and counterexample unit tests (`tests/test_acceptance_contracts.py`) and CI coverage. [ft-891-firmware-study#476](https://github.com/rwjblue/ft-891-firmware-study/issues/476)
+- Add stock-free H8SX patch contract verification (`tools/sim_contracts.py` and `tools/simrun.py --assert-contracts`) running unmodified linked `lifecycle-bus` and `scratch-bus` provider bytes against a test-only slot-1 borrower and negative fixtures (discarded OOB read, restored transient OOB write, post-confirm use, missing callback, image-hash mismatch, and truncated stream), wired into the H8SX Build & Sim CI job. [ft-891-firmware-study#476](https://github.com/rwjblue/ft-891-firmware-study/issues/476)
+
+### Changed
+
+- Speed up Dual-MCU acceptance CI by sharding across four runners with recalibrated chunk limits and weights, sharing booted snapshots and precompiled local patches across sibling workers, caching panel-relay's compiled wire driver, moving constant FRAM setup power cycles into cached snapshots, and splitting test_bench_kit.py into per-stage test methods. [#195](https://github.com/rwjblue/ft-891-patches/pull/195)
+- Resolve RecommendedDistStack, RecommendedModeKeysStack, and layered Recommended acceptance stacks dynamically from the latest ft-891-firmware-study/data/firmware-distributions/<N>.json snapshot at acceptance runtime instead of hardcoding per-distribution patch lists, update operator control journeys for Smart Quick Dial AUTO and sticky Quick Dial, and drop superseded quickdial_fine from data/891flash.toml's recommended list. [ft-891-firmware-study#673](https://github.com/rwjblue/ft-891-firmware-study/pull/673)
+- Consolidate cross-patch H8SX assembly (.inc) and host C99 (.h) helpers into top-level include/ (rx_guards, menu_abbr_table, menu_live, tx_bus_probe, swr_math, menu_recall, mode_class, meter_observer, sub_text_line, scratch_lease) with zero new runtime cross-patch requires, updating tools/gen_menu_labels.py to emit a single shared table and reclaiming flash cave headroom across tight MAIN caves. [#189](https://github.com/rwjblue/ft-891-patches/issues/189)
+- Expand data/891flash.toml to pin all seven community patches with version and SHA-256 checks, make read_upstream_patch fail closed, and verify the full pin in CI with python -m tools.acceptance --verify-flash-pin. [ft-891-firmware-study#655](https://github.com/rwjblue/ft-891-firmware-study/issues/655) [#182](https://github.com/rwjblue/ft-891-patches/pull/182)
+
 ## 2026-12-16
 
 ### Added
