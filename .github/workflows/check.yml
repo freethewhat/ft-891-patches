@@ -205,7 +205,7 @@ jobs:
             --flash-dir "$RUNNER_TEMP/891flash"
 
       - name: Run dual-MCU contract assertions (lifecycle-bus, scratch-bus, key-bus)
-        if: matrix.shard == '1/4'
+        if: matrix.shard == '3/4'
         env:
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
         run: |
