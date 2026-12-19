@@ -68,11 +68,6 @@ class SyntheticLease(RadioTestCase):
                 image[span] = r.data
         return bytes(image), panel
 
-    @classmethod
-    def stack_snapshot(cls, session):
-        main, panel = cls.stack_images(session)
-        return session.snapshot_images(main, panel)[0]
-
     def test_existing_ui_and_persistence(self):
         def exercise():
             yield self.lcd()

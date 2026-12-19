@@ -37,7 +37,7 @@ class BadgeProbe(RadioTestCase):
     patches = (*BUS, "lifecycle-bus")
 
     @classmethod
-    def stack_snapshot(cls, session):
+    def stack_images(cls, session):
         main, panel = session.build_stack(cls.patches, cls.upstream_patches)
         image, written = bytearray(main), bytearray(len(main))
         spec = read_spec(PROBE)
@@ -52,7 +52,7 @@ class BadgeProbe(RadioTestCase):
                 _apply_region_checked(
                     image, written, region, board="main", owner=spec.root.name
                 )
-        return session.snapshot_images(bytes(image), panel)[0]
+        return bytes(image), panel
 
     def test_compact_then_upgrade_beside_split_and_lock(self):
         self.cat("FA014200000;MD02;FB014210000;ST1;VX1;PR01;LK1;")

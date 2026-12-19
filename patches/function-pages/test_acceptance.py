@@ -17,7 +17,7 @@ GRID = 0xFF2A19
 PROBE = 0xFF9054  # Test-only selected ID and call counter
 
 
-def with_tools(session, patches, slots, action=None):
+def with_tools_images(session, patches, slots, action=None):
     main, panel = session.build_stack(patches)
     image = bytearray(main)
     root = Path(__file__).resolve().parent
@@ -40,7 +40,12 @@ def with_tools(session, patches, slots, action=None):
             if image[span] != b"\xff" * len(region.data):
                 raise ValueError("tool fixture collision")
             image[span] = region.data
-    return session.snapshot_images(bytes(image), panel)[0]
+    return bytes(image), panel
+
+
+def with_tools(session, patches, slots, action=None):
+    main, panel = with_tools_images(session, patches, slots, action)
+    return session.snapshot_images(main, panel)[0]
 
 
 HYBRID_BASE = 0x5BA0
@@ -123,8 +128,8 @@ class InertShortcut(Assignments, RadioTestCase):
     patches = (*BASE, "softkey-pages")
 
     @classmethod
-    def stack_snapshot(cls, session):
-        return with_tools(
+    def stack_images(cls, session):
+        return with_tools_images(
             session, cls.patches, [(0, "_sweep"), (5, "_qtune")], PROBE_ACTION
         )
 
@@ -246,8 +251,8 @@ class TwoTools(Assignments, RadioTestCase):
     )
 
     @classmethod
-    def stack_snapshot(cls, session):
-        return with_tools(session, cls.patches, [(0, "_sweep")])
+    def stack_images(cls, session):
+        return with_tools_images(session, cls.patches, [(0, "_sweep")])
 
     def open_page(self):
         self.assert_ram(STATE, bytes([0, 0, 2]))
@@ -366,8 +371,8 @@ class ProfileSubpage(RadioTestCase):
     patches = (*TwoTools.patches, "profiles")
 
     @classmethod
-    def stack_snapshot(cls, session):
-        return with_tools(session, cls.patches, [(5, "_sweep")])
+    def stack_images(cls, session):
+        return with_tools_images(session, cls.patches, [(5, "_sweep")])
 
     def test_back_returns_to_profl_between_two_other_tools(self):
         for _ in range(4):
@@ -396,8 +401,8 @@ class SixTools(RadioTestCase):
     patches = BASE
 
     @classmethod
-    def stack_snapshot(cls, session):
-        return with_tools(
+    def stack_images(cls, session):
+        return with_tools_images(
             session,
             cls.patches,
             [(i, "_qtune" if i % 2 else "_sweep") for i in range(6)],

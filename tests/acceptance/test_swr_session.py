@@ -84,7 +84,7 @@ class SessionStack(RadioTestCase):
         return spec.targets["main"], None
 
     @classmethod
-    def stack_snapshot(cls, session):
+    def stack_images(cls, session):
         validate_allocations([*(ROOT / "patches").glob("*/patch.toml"), FIXTURE])
         main, panel = session.build_stack(cls.patches)
         images = {"main": bytearray(main), "panel": bytearray(panel)}
@@ -113,7 +113,7 @@ class SessionStack(RadioTestCase):
                     ptrs=(Ptr(0x48204, "_probe", "erased"),),
                 )
                 add(probe, root, "probe")
-        return session.snapshot_images(bytes(images["main"]), bytes(images["panel"]))[0]
+        return bytes(images["main"]), bytes(images["panel"])
 
     def open_page(self):
         for _ in range(4):

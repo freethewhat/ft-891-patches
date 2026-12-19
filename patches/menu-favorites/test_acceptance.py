@@ -1332,13 +1332,13 @@ class LegacyPagesStack:
     patches = PagedCATTests.patches
 
     @classmethod
-    def stack_snapshot(cls, session):
+    def stack_images(cls, session):
         # Simulate a panel-only owner, including SKA2 but no FKH1 API.
         main, panel = session.build_stack(cls.patches)
         image = bytearray(main)
         assert main[0x461FC:0x46200] == b"FKH1"
         image[0x461F4:0x46200] = b"\xff" * 12
-        return session.snapshot_images(bytes(image), panel)[0]
+        return bytes(image), panel
 
 
 class LegacyPagesCATTests(LegacyPagesStack, OwnedLayout, RadioTestCase):
@@ -1607,12 +1607,12 @@ class IncompatibleMultiCATTests(RadioTestCase):
     patches = MultiCATTests.patches
 
     @classmethod
-    def stack_snapshot(cls, session):
+    def stack_images(cls, session):
         main, panel = session.build_stack(cls.patches)
         assert main[0x469FC:0x46A00] == b"FKM2"
         image = bytearray(main)
         image[0x469FC:0x46A00] = b"FKM1"
-        return session.snapshot_images(bytes(image), panel)[0]
+        return bytes(image), panel
 
     def test_fk_multi_unknown_abi_not_discoverable_or_callable(self):
         with self.hold("F"):
@@ -1870,7 +1870,7 @@ class FavoritesCATStackTests(MultiLayout, EmbeddedMainStack, RadioTestCase):
     patches = (*EmbeddedMainStack.patches, "tx-bus")
 
     @classmethod
-    def stack_snapshot(cls, session):
+    def stack_images(cls, session):
         # Scope also patches DSP, which RadioSim doesn't execute. Exercise
         # just its pinned MAIN parser hook alongside VS and the other mods.
         path = session.flash_patches_dir / "ft891_scope.patch.json"
@@ -1888,7 +1888,7 @@ class FavoritesCATStackTests(MultiLayout, EmbeddedMainStack, RadioTestCase):
         )
         for region in regions:
             _apply_region_checked(image, written, region, board="main", owner="scope")
-        return session.snapshot_images(bytes(image), session.stock_panel)[0]
+        return bytes(image), session.stock_panel
 
     def test_fk_coexists_with_id_ex_vs_zs(self):
         for request, reply in VECTORS["transport"]:
